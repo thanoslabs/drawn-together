@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "tsc --target ES2022 --module commonjs --skipLibCheck --outDir .test-build src/drawing-format.test.ts && node --input-type=commonjs -e \"const fs=require('fs');fs.writeFileSync('.test-build/package.json','{\\\"type\\\":\\\"commonjs\\\"}');require('./.test-build/drawing-format.test.js')\""
   },
   "dependencies": {
     "react": "19.1.0",
