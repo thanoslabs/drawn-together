@@ -1,7 +1,7 @@
 import './drawing.css';
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
-import { H, render, W } from './drawing';
+import { applyOperation, H, render, W } from './drawing';
 import { allowed, deserialize, serialize } from './drawing-format';
 import type { Modifier } from './drawing-format';
 import type { Operation, Point } from './drawing';
@@ -80,7 +80,16 @@ export function DrawingStudio({ onOperation, incoming = [], readOnly = false, st
     const pixelWidth = Math.round(W * dpr);
     const pixelHeight = Math.round(H * dpr);
 
-    if (force || !cache.current || cacheOps.current !== ops || cacheFrame.current !== frame || cacheDpr.current !== dpr) {
+    const previousOps = cacheOps.current;
+    const canAppend = !force && !!cache.current && !!previousOps && frame === null && cacheFrame.current === null && cacheDpr.current === dpr && ops.length === previousOps.length + 1 && previousOps.every((operation, index) => ops[index] === operation);
+    if (canAppend && cache.current) {
+      const layerContext = cache.current.getContext('2d', { willReadFrequently: true });
+      if (layerContext) {
+        layerContext.setTransform(dpr, 0, 0, dpr, 0, 0);
+        applyOperation(layerContext, ops[ops.length - 1]);
+      }
+      cacheOps.current = ops;
+    } else if (force || !cache.current || cacheOps.current !== ops || cacheFrame.current !== frame || cacheDpr.current !== dpr) {
       const layer = cache.current ?? document.createElement('canvas');
       layer.width = pixelWidth;
       layer.height = pixelHeight;

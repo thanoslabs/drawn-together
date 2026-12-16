@@ -34,14 +34,15 @@ function fill(ctx:CanvasRenderingContext2D,p:Point,color:string){
 	}
  ctx.putImageData(img,0,0);
 }
+export function applyOperation(ctx:CanvasRenderingContext2D,op:Operation){
+	if(op.kind==='clear'){ctx.fillStyle='#ffffff';ctx.fillRect(0,0,W,H);return;}
+	if(op.kind==='fill'){fill(ctx,op.point,op.color);return;}
+	const [first,...rest]=op.points;if(!first)return;
+	ctx.strokeStyle=ctx.fillStyle=op.color;ctx.lineWidth=op.width;ctx.lineCap='round';ctx.lineJoin='round';
+	ctx.beginPath();ctx.arc(first.x,first.y,op.width/2,0,Math.PI*2);ctx.fill();
+	ctx.beginPath();ctx.moveTo(first.x,first.y);for(const p of rest)ctx.lineTo(p.x,p.y);ctx.stroke();
+}
 export function render(ctx:CanvasRenderingContext2D,ops:Operation[]){
- ctx.fillStyle='#ffffff';ctx.fillRect(0,0,W,H);
- for(const op of ops){
-  if(op.kind==='clear'){ctx.fillStyle='#ffffff';ctx.fillRect(0,0,W,H);continue;}
-  if(op.kind==='fill'){fill(ctx,op.point,op.color);continue;}
-  const [first,...rest]=op.points;if(!first)continue;
-  ctx.strokeStyle=ctx.fillStyle=op.color;ctx.lineWidth=op.width;ctx.lineCap='round';ctx.lineJoin='round';
-  ctx.beginPath();ctx.arc(first.x,first.y,op.width/2,0,Math.PI*2);ctx.fill();
-  ctx.beginPath();ctx.moveTo(first.x,first.y);for(const p of rest)ctx.lineTo(p.x,p.y);ctx.stroke();
- }
+	ctx.fillStyle='#ffffff';ctx.fillRect(0,0,W,H);
+	for(const op of ops)applyOperation(ctx,op);
 }
