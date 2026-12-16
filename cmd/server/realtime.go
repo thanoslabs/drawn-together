@@ -44,6 +44,7 @@ type serverMessage struct {
 	RequestID string            `json:"requestId,omitempty"`
 	Error     string            `json:"error,omitempty"`
 	Room      *roomSnapshot     `json:"room,omitempty"`
+	Game      *gameProjection   `json:"game,omitempty"`
 	Operation *drawingOperation `json:"operation,omitempty"`
 	Player    *playerSnapshot   `json:"player,omitempty"`
 	Players   []playerSnapshot  `json:"players,omitempty"`
@@ -74,6 +75,7 @@ type roomSnapshot struct {
 	Sequence uint64             `json:"sequence"`
 	Phase    string             `json:"phase"`
 	HostID   string             `json:"hostId"`
+	ModeID   string             `json:"modeId"`
 }
 
 type room struct {
@@ -84,6 +86,8 @@ type room struct {
 	drawing  []drawingOperation
 	sequence uint64
 	phase    string
+	mode     gameMode
+	game     modeState
 	updated  time.Time
 }
 
@@ -135,7 +139,7 @@ func (h *roomHub) create(name string) (*room, string, error) {
 			h.mu.Unlock()
 			continue
 		}
-		r := &room{code: code, hostID: id, players: map[string]*player{id: {id: id, name: name, send: make(chan serverMessage, 64)}}, phase: "lobby", updated: time.Now()}
+		r := &room{code: code, hostID: id, players: map[string]*player{id: {id: id, name: name, send: make(chan serverMessage, 64)}}, phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, updated: time.Now()}
 		h.rooms[code] = r
 		h.mu.Unlock()
 		return r, id, nil
@@ -184,7 +188,7 @@ func (h *roomHub) ensureRoom(code string) *room {
 	if r := h.rooms[code]; r != nil {
 		return r
 	}
-	r := &room{code: code, players: make(map[string]*player), phase: "lobby", updated: time.Now()}
+	r := &room{code: code, players: make(map[string]*player), phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, updated: time.Now()}
 	h.rooms[code] = r
 	return r
 }
@@ -196,7 +200,11 @@ func (r *room) snapshot() roomSnapshot {
 }
 
 func (r *room) snapshotLocked() roomSnapshot {
-	s := roomSnapshot{Code: r.code, Drawing: append([]drawingOperation(nil), r.drawing...), Sequence: r.sequence, Phase: r.phase, HostID: r.hostID}
+	modeID := "draw-guess"
+	if r.mode != nil {
+		modeID = r.mode.ID()
+	}
+	s := roomSnapshot{Code: r.code, Drawing: append([]drawingOperation(nil), r.drawing...), Sequence: r.sequence, Phase: r.game.Phase, HostID: r.hostID, ModeID: modeID}
 	for _, p := range r.players {
 		s.Players = append(s.Players, playerSnapshot{ID: p.id, Name: p.name, Connected: p.conn != nil, Host: p.id == r.hostID})
 	}
@@ -241,6 +249,10 @@ func (r *room) connect(id, name string, conn *websocket.Conn) (*player, error) {
 	r.updated = time.Now()
 	snap := r.snapshotLocked()
 	p.send <- serverMessage{Type: "room.state", Room: &snap, At: time.Now()}
+	if r.mode != nil {
+		projection := r.mode.Project(r.game, snap, p.id, false)
+		p.send <- serverMessage{Type: "game.state", Game: &projection, At: time.Now()}
+	}
 	r.broadcastLocked(serverMessage{Type: "player.joined", Players: snap.Players, At: time.Now()})
 	return p, nil
 }
@@ -267,6 +279,40 @@ func (r *room) handle(p *player, message clientMessage) error {
 	switch message.Type {
 	case "ping":
 		p.send <- serverMessage{Type: "pong", RequestID: message.RequestID, At: time.Now()}
+		if r.mode != nil && r.mode.Tick(&r.game, time.Now()) {
+			r.phase = r.game.Phase
+			r.broadcastGameLocked()
+		}
+	case "host.start":
+		if p.id != r.hostID {
+			return errors.New("host permission required")
+		}
+		if r.mode == nil {
+			return errors.New("game mode unavailable")
+		}
+		ids := make([]string, 0, len(r.players))
+		for id := range r.players {
+			ids = append(ids, id)
+		}
+		if err := r.mode.Start(&r.game, ids, time.Now()); err != nil {
+			return err
+		}
+		r.phase = r.game.Phase
+		r.updated = time.Now()
+		r.broadcastGameLocked()
+	case "host.advance":
+		if p.id != r.hostID {
+			return errors.New("host permission required")
+		}
+		if r.mode == nil {
+			return errors.New("game mode unavailable")
+		}
+		if err := r.mode.Advance(&r.game, time.Now()); err != nil {
+			return err
+		}
+		r.phase = r.game.Phase
+		r.updated = time.Now()
+		r.broadcastGameLocked()
 	case "draw":
 		if message.Operation == nil || !validDrawingOperation(*message.Operation) {
 			return errors.New("invalid drawing operation")
@@ -278,6 +324,22 @@ func (r *room) handle(p *player, message clientMessage) error {
 		return fmt.Errorf("unsupported message type %q", message.Type)
 	}
 	return nil
+}
+
+func (r *room) broadcastGameLocked() {
+	snap := r.snapshotLocked()
+	for _, p := range r.players {
+		if p.conn == nil {
+			continue
+		}
+		projection := r.mode.Project(r.game, snap, p.id, false)
+		select {
+		case p.send <- serverMessage{Type: "game.state", Game: &projection, At: time.Now()}:
+		default:
+			_ = p.conn.Close()
+			p.conn = nil
+		}
+	}
 }
 
 func validDrawingOperation(op drawingOperation) bool {

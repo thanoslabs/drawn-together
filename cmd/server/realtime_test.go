@@ -52,6 +52,13 @@ func TestRoomProtocolBroadcastAndHeartbeat(t *testing.T) {
 	if snapshot.Type != "room.state" || snapshot.Room == nil || snapshot.Room.HostID != "one" {
 		t.Fatalf("unexpected initial state: %+v", snapshot)
 	}
+	var game serverMessage
+	if err := conn.ReadJSON(&game); err != nil {
+		t.Fatal(err)
+	}
+	if game.Type != "game.state" || game.Game == nil || game.Game.Prompt != "" {
+		t.Fatalf("unexpected or private initial game state: %+v", game)
+	}
 	var joined serverMessage
 	if err := conn.ReadJSON(&joined); err != nil {
 		t.Fatal(err)
