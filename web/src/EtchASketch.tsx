@@ -97,7 +97,11 @@ export function EtchASketch() {
   function undo() {
     setOperations(value => {
       const next = value.slice(0, -1);
-      const previous = [...next].reverse().find(operation => operation.kind === 'stroke');
+      let lastClear = -1;
+      next.forEach((operation, index) => {
+        if (operation.kind === 'clear') lastClear = index;
+      });
+      const previous = [...next.slice(lastClear + 1)].reverse().find(operation => operation.kind === 'stroke');
       const point = previous?.kind === 'stroke' ? previous.points.at(-1) ?? START : START;
       cursorRef.current = point;
       setCursor(point);
@@ -113,6 +117,7 @@ export function EtchASketch() {
       role="group"
       tabIndex={0}
       aria-label="Etch-a-Sketch drawing controls"
+      onClick={() => drawing.current?.focus()}
       onKeyDown={move}
     >
       <p><strong>Use the arrow keys to draw.</strong> Hold Shift for smaller steps. Click here if the keys stop moving the sketch.</p>
