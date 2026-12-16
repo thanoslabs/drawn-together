@@ -197,11 +197,20 @@ export function DrawingStudio({ onOperation, incoming = [], readOnly = false, st
 
   function keyDown(event: KeyboardEvent<HTMLCanvasElement>) {
     if (readOnly || frame !== null || event.ctrlKey || event.metaKey || event.altKey) return;
-    const keys: Record<string, Tool> = { b: 'brush', e: 'eraser', g: 'fill' };
-    const next = keys[event.key.toLowerCase()];
-    if (!next) return;
-    event.preventDefault();
-    setTool(next);
+    const keys: Record<string, Tool> = { q: 'brush', w: 'eraser', e: 'fill' };
+    const shortcut = event.key.toLowerCase();
+    const next = keys[shortcut];
+    if (next) {
+      event.preventDefault();
+      setTool(next);
+      return;
+    }
+    const paletteIndex = Number(event.key) - 1;
+    if (Number.isInteger(paletteIndex) && paletteIndex >= 0 && paletteIndex < palette.length) {
+      event.preventDefault();
+      setColor(palette[paletteIndex]);
+      setTool('brush');
+    }
   }
 
   function undo() {
@@ -217,15 +226,15 @@ export function DrawingStudio({ onOperation, incoming = [], readOnly = false, st
   }
 
   const tools: Tool[] = ['brush', 'eraser', 'fill'];
-  const labels: Record<Tool, string> = { brush: 'Brush (B)', eraser: 'Eraser (E)', fill: 'Bucket (G)' };
+  const labels: Record<Tool, string> = { brush: 'Brush (Q)', eraser: 'Eraser (W)', fill: 'Bucket (E)' };
   return <div className="drawing-studio" data-read-only={readOnly}>
     <div className="tools" aria-label="Drawing tools">
       {tools.map(item => <button key={item} aria-pressed={tool === item} onClick={() => setTool(item)}>{labels[item]}</button>)}
       <label>Size <input type="range" min="1" max="40" value={width} onChange={event => setWidth(Number(event.target.value))} /></label>
     </div>
-    <div className="tools">{palette.map(value => <button key={value} className="swatch" style={{ background: value }} aria-label={`Colour ${value}`} aria-pressed={color === value} onClick={() => { setColor(value); setTool('brush'); }} />)}</div>
-    <p className="drawing-hint">Focus the canvas and press B for brush, E for eraser, or G for bucket.</p>
-    <canvas ref={canvas} className={`tool-${tool}`} tabIndex={readOnly ? -1 : 0} width={W} height={H} aria-label={readOnly ? 'Spectator drawing canvas' : 'Drawing canvas. Press B for brush, E for eraser, G for bucket.'} onKeyDown={keyDown} onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end} />
+    <div className="tools palette-row">{palette.map((value, index) => <button key={value} className="swatch" style={{ background: value }} title={`Palette colour ${index + 1}`} aria-label={`Colour ${value}, shortcut ${index + 1}`} aria-pressed={color === value} onClick={() => { setColor(value); setTool('brush'); }} />)}<label className="rainbow-picker" title="Choose a custom colour"><span aria-hidden="true">+</span><input type="color" value={color} aria-label="Choose a custom colour" onChange={event => { setColor(event.target.value); setTool('brush'); }} /></label></div>
+    <p className="drawing-hint">Focus the canvas: Q brush, W eraser, E bucket, and 1–7 choose a palette colour.</p>
+    <canvas ref={canvas} className={`tool-${tool}`} tabIndex={readOnly ? -1 : 0} width={W} height={H} aria-label={readOnly ? 'Spectator drawing canvas' : 'Drawing canvas. Press Q for brush, W for eraser, E for bucket, or 1 through 7 for palette colours.'} onKeyDown={keyDown} onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end} />
     <div className="tools">
       <button disabled={!ops.length || !!draft} onClick={undo}>Undo</button>
       <button disabled={!redo.length || !!draft} onClick={forward}>Redo</button>
