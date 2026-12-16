@@ -1,0 +1,269 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	maxMessageBytes = 64 << 10
+	maxPoints       = 2000
+	maxRoomPlayers  = 12
+)
+
+type drawingPoint struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+type drawingOperation struct {
+	Kind   string         `json:"kind"`
+	Color  string         `json:"color,omitempty"`
+	Width  float64        `json:"width,omitempty"`
+	Point  *drawingPoint  `json:"point,omitempty"`
+	Points []drawingPoint `json:"points,omitempty"`
+}
+
+type clientMessage struct {
+	Type      string            `json:"type"`
+	RequestID string            `json:"requestId,omitempty"`
+	Operation *drawingOperation `json:"operation,omitempty"`
+	Name      string            `json:"name,omitempty"`
+}
+
+type serverMessage struct {
+	Type      string            `json:"type"`
+	RequestID string            `json:"requestId,omitempty"`
+	Error     string            `json:"error,omitempty"`
+	Room      *roomSnapshot     `json:"room,omitempty"`
+	Operation *drawingOperation `json:"operation,omitempty"`
+	Player    *playerSnapshot   `json:"player,omitempty"`
+	Players   []playerSnapshot  `json:"players,omitempty"`
+	Sequence  uint64            `json:"sequence,omitempty"`
+	At        time.Time         `json:"at,omitempty"`
+}
+
+type player struct {
+	id        string
+	name      string
+	conn      *websocket.Conn
+	send      chan serverMessage
+	lastSeen  time.Time
+	reconnect string
+}
+
+type playerSnapshot struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Connected bool   `json:"connected"`
+	Host      bool   `json:"host"`
+}
+
+type roomSnapshot struct {
+	Code     string             `json:"code"`
+	Players  []playerSnapshot   `json:"players"`
+	Drawing  []drawingOperation `json:"drawing"`
+	Sequence uint64             `json:"sequence"`
+	Phase    string             `json:"phase"`
+	HostID   string             `json:"hostId"`
+}
+
+type room struct {
+	mu       sync.RWMutex
+	code     string
+	hostID   string
+	players  map[string]*player
+	drawing  []drawingOperation
+	sequence uint64
+	phase    string
+	updated  time.Time
+}
+
+type roomHub struct {
+	mu    sync.RWMutex
+	rooms map[string]*room
+}
+
+func newRoomHub() *roomHub { return &roomHub{rooms: make(map[string]*room)} }
+
+func (h *roomHub) room(code string) *room {
+	h.mu.RLock()
+	r := h.rooms[code]
+	h.mu.RUnlock()
+	return r
+}
+
+func (h *roomHub) ensureRoom(code string) *room {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := h.rooms[code]; r != nil {
+		return r
+	}
+	r := &room{code: code, players: make(map[string]*player), phase: "lobby", updated: time.Now()}
+	h.rooms[code] = r
+	return r
+}
+
+func (r *room) snapshot() roomSnapshot {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.snapshotLocked()
+}
+
+func (r *room) snapshotLocked() roomSnapshot {
+	s := roomSnapshot{Code: r.code, Drawing: append([]drawingOperation(nil), r.drawing...), Sequence: r.sequence, Phase: r.phase, HostID: r.hostID}
+	for _, p := range r.players {
+		s.Players = append(s.Players, playerSnapshot{ID: p.id, Name: p.name, Connected: p.conn != nil, Host: p.id == r.hostID})
+	}
+	return s
+}
+
+func (r *room) broadcastLocked(message serverMessage) {
+	for _, p := range r.players {
+		if p.conn == nil {
+			continue
+		}
+		select {
+		case p.send <- message:
+		default:
+			_ = p.conn.Close()
+			p.conn = nil
+		}
+	}
+}
+
+func (r *room) connect(id, name string, conn *websocket.Conn) (*player, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.players[id]
+	if p == nil {
+		if len(r.players) >= maxRoomPlayers {
+			return nil, errors.New("room is full")
+		}
+		p = &player{id: id, name: name, send: make(chan serverMessage, 64)}
+		r.players[id] = p
+	}
+	if p.conn != nil {
+		_ = p.conn.Close()
+	}
+	p.conn, p.lastSeen = conn, time.Now()
+	if p.name == "" {
+		p.name = name
+	}
+	if r.hostID == "" {
+		r.hostID = id
+	}
+	r.updated = time.Now()
+	snap := r.snapshotLocked()
+	p.send <- serverMessage{Type: "room.state", Room: &snap, At: time.Now()}
+	r.broadcastLocked(serverMessage{Type: "player.joined", Players: snap.Players, At: time.Now()})
+	return p, nil
+}
+
+func (r *room) disconnect(p *player, conn *websocket.Conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if current := r.players[p.id]; current == p && p.conn == conn {
+		p.conn = nil
+		p.lastSeen = time.Now()
+		r.updated = time.Now()
+		snap := r.snapshotLocked()
+		r.broadcastLocked(serverMessage{Type: "player.left", Players: snap.Players, At: time.Now()})
+	}
+}
+
+func (r *room) handle(p *player, message clientMessage) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.players[p.id] != p || p.conn == nil {
+		return errors.New("not a room member")
+	}
+	p.lastSeen, r.updated = time.Now(), time.Now()
+	switch message.Type {
+	case "ping":
+		p.send <- serverMessage{Type: "pong", RequestID: message.RequestID, At: time.Now()}
+	case "draw":
+		if message.Operation == nil || !validDrawingOperation(*message.Operation) {
+			return errors.New("invalid drawing operation")
+		}
+		r.drawing = append(r.drawing, *message.Operation)
+		r.sequence++
+		r.broadcastLocked(serverMessage{Type: "draw", Operation: message.Operation, Sequence: r.sequence, At: time.Now()})
+	default:
+		return fmt.Errorf("unsupported message type %q", message.Type)
+	}
+	return nil
+}
+
+func validDrawingOperation(op drawingOperation) bool {
+	switch op.Kind {
+	case "clear":
+		return true
+	case "fill":
+		return validColor(op.Color) && op.Point != nil && validPoint(*op.Point)
+	case "stroke":
+		if !validColor(op.Color) || op.Width < 1 || op.Width > 40 || len(op.Points) == 0 || len(op.Points) > maxPoints {
+			return false
+		}
+		for _, p := range op.Points {
+			if !validPoint(p) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func validPoint(p drawingPoint) bool { return p.X >= 0 && p.X <= 800 && p.Y >= 0 && p.Y <= 600 }
+func validColor(c string) bool {
+	if len(c) != 7 || c[0] != '#' {
+		return false
+	}
+	for _, ch := range c[1:] {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *player) writePump(done chan struct{}) {
+	ticker := time.NewTicker(25 * time.Second)
+	defer func() { ticker.Stop(); _ = p.conn.Close(); close(done) }()
+	for {
+		select {
+		case message, ok := <-p.send:
+			_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if !ok {
+				_ = p.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
+			if err := p.conn.WriteJSON(message); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := p.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func readClientMessage(conn *websocket.Conn) (clientMessage, error) {
+	conn.SetReadLimit(maxMessageBytes)
+	_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(60 * time.Second)) })
+	var message clientMessage
+	err := conn.ReadJSON(&message)
+	return message, err
+}
+
+func encodeSnapshot(s roomSnapshot) json.RawMessage { b, _ := json.Marshal(s); return b }
