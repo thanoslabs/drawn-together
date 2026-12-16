@@ -39,6 +39,7 @@ build/
 # Testing
 coverage/
 .nyc_output/
+web/.test-build/
 
 # Python
 __pycache__/
