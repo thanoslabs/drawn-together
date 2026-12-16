@@ -95,6 +95,38 @@ func TestRoomProtocolBroadcastAndHeartbeat(t *testing.T) {
 	if event.Type != "draw" || event.Sequence != 1 {
 		t.Fatalf("unexpected draw event: %+v", event)
 	}
+	_ = conn.Close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		rm.mu.RLock()
+		disconnected := rm.players[playerID].conn == nil
+		rm.mu.RUnlock()
+		if disconnected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	reconnected, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reconnected.Close()
+	if err = reconnected.WriteJSON(clientMessage{Type: "auth", PlayerID: playerID, Token: token}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		var recovered serverMessage
+		if err = reconnected.ReadJSON(&recovered); err != nil {
+			t.Fatal(err)
+		}
+		if recovered.Type == "room.state" {
+			if recovered.Room.Sequence != 1 || len(recovered.Room.Drawing) != 1 {
+				t.Fatalf("room state did not recover: %+v", recovered)
+			}
+			return
+		}
+	}
+	t.Fatal("reconnection did not send the room snapshot")
 }
 
 func TestRoomRejectsFullMembership(t *testing.T) {
@@ -197,5 +229,45 @@ func TestSpectatorProjectionDoesNotConsumeSlotOrLeakPrompt(t *testing.T) {
 	}
 	if state.Game.Prompt != "secret clue" {
 		t.Fatalf("reveal did not publish clue: %+v", state.Game)
+	}
+}
+
+func TestReconnectTokenAndExpiryCleanup(t *testing.T) {
+	hub := newRoomHub()
+	rm, id, token, err := hub.create("Host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = rm.connect(id, "Host", "wrong-token", nil); err == nil {
+		t.Fatal("expected invalid token")
+	}
+	if !validTokenForPlayer(rm.players[id], token) {
+		t.Fatal("token does not match stored digest")
+	}
+	player := rm.players[id]
+	player.lastSeen = time.Now().Add(-16 * time.Minute)
+	hub.cleanup(time.Now())
+	if _, exists := rm.players[id]; exists {
+		t.Fatal("disconnected player did not expire")
+	}
+	if hub.room(rm.code) == nil {
+		t.Fatal("room expired before its idle retention")
+	}
+	hub.cleanup(time.Now().Add(3 * time.Hour))
+	if hub.room(rm.code) != nil {
+		t.Fatal("empty room did not expire")
+	}
+}
+
+func TestHostMigratesToEarliestConnectedPlayer(t *testing.T) {
+	room := &room{hostID: "host", players: map[string]*player{}, phase: "lobby", mode: drawGuessMode{}, game: modeState{Phase: "lobby"}}
+	hostConn, guestConn := &websocket.Conn{}, &websocket.Conn{}
+	host := &player{id: "host", conn: hostConn, send: make(chan serverMessage, 4), joinedAt: time.Now().Add(-time.Minute)}
+	guest := &player{id: "guest", conn: guestConn, send: make(chan serverMessage, 4), joinedAt: time.Now()}
+	room.players[host.id] = host
+	room.players[guest.id] = guest
+	room.disconnect(host, hostConn)
+	if room.hostID != "guest" {
+		t.Fatalf("host did not migrate: %s", room.hostID)
 	}
 }

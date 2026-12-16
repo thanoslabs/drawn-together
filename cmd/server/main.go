@@ -157,6 +157,13 @@ func main() {
 		addr = ":8080"
 	}
 	hub := newRoomHub()
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			hub.cleanup(now)
+		}
+	}()
 	server := &http.Server{Addr: addr, Handler: handlerWithHub(root, hub), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }
