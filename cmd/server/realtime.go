@@ -1,9 +1,12 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -89,7 +92,84 @@ type roomHub struct {
 	rooms map[string]*room
 }
 
+type createRoomRequest struct {
+	Name string `json:"name"`
+}
+type joinRoomRequest struct {
+	Name string `json:"name"`
+}
+type lobbyResponse struct {
+	Code     string       `json:"code"`
+	PlayerID string       `json:"playerId"`
+	Host     bool         `json:"host"`
+	ShareURL string       `json:"shareUrl"`
+	Room     roomSnapshot `json:"room"`
+}
+
 func newRoomHub() *roomHub { return &roomHub{rooms: make(map[string]*room)} }
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (h *roomHub) create(name string) (*room, string, error) {
+	if !validPlayerName(name) {
+		return nil, "", errors.New("name must be 1–24 characters")
+	}
+	for attempts := 0; attempts < 5; attempts++ {
+		b, err := randBytes(3)
+		if err != nil {
+			return nil, "", err
+		}
+		code := strings.ToUpper(hex.EncodeToString(b[:2]))
+		id, err := randomHex(16)
+		if err != nil {
+			return nil, "", err
+		}
+		h.mu.Lock()
+		if h.rooms[code] != nil {
+			h.mu.Unlock()
+			continue
+		}
+		r := &room{code: code, hostID: id, players: map[string]*player{id: {id: id, name: name, send: make(chan serverMessage, 64)}}, phase: "lobby", updated: time.Now()}
+		h.rooms[code] = r
+		h.mu.Unlock()
+		return r, id, nil
+	}
+	return nil, "", errors.New("could not allocate a room code")
+}
+
+func randBytes(n int) ([]byte, error) { b := make([]byte, n); _, err := rand.Read(b); return b, err }
+
+func validPlayerName(name string) bool {
+	return len(strings.TrimSpace(name)) > 0 && len([]rune(name)) <= 24
+}
+
+func (h *roomHub) join(code, name string) (*room, string, error) {
+	if !validPlayerName(name) {
+		return nil, "", errors.New("name must be 1–24 characters")
+	}
+	r := h.room(strings.ToUpper(code))
+	if r == nil {
+		return nil, "", errors.New("room not found")
+	}
+	id, err := randomHex(16)
+	if err != nil {
+		return nil, "", err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.players) >= maxRoomPlayers {
+		return nil, "", errors.New("room is full")
+	}
+	r.players[id] = &player{id: id, name: strings.TrimSpace(name), send: make(chan serverMessage, 64)}
+	r.updated = time.Now()
+	return r, id, nil
+}
 
 func (h *roomHub) room(code string) *room {
 	h.mu.RLock()

@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -23,6 +25,39 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("POST /api/rooms", func(w http.ResponseWriter, r *http.Request) {
+		var request createRoomRequest
+		if err := decodeJSON(w, r, &request); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		rm, id, err := hub.create(request.Name)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Host: true, ShareURL: "/?room=" + rm.code, Room: rm.snapshot()})
+	})
+	mux.HandleFunc("POST /api/rooms/{code}/join", func(w http.ResponseWriter, r *http.Request) {
+		var request joinRoomRequest
+		if err := decodeJSON(w, r, &request); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		rm, id, err := hub.join(r.PathValue("code"), request.Name)
+		if err != nil {
+			status := http.StatusBadRequest
+			if err.Error() == "room not found" {
+				status = http.StatusNotFound
+			}
+			if err.Error() == "room is full" {
+				status = http.StatusConflict
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Room: rm.snapshot()})
 	})
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
 		code, id := r.URL.Query().Get("room"), r.URL.Query().Get("player")
@@ -62,6 +97,26 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 	})
 	mux.Handle("/", http.FileServer(http.Dir(root)))
 	return mux
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	defer r.Body.Close()
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return errors.New("request must contain one JSON value")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
 }
 
 func main() {

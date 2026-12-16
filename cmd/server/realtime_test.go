@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -88,5 +90,46 @@ func TestRoomRejectsFullMembership(t *testing.T) {
 	}
 	if _, err := r.connect("overflow", "", nil); err == nil {
 		t.Fatal("expected room full error")
+	}
+}
+
+func TestLobbyCreateJoinAndCapacity(t *testing.T) {
+	hub := newRoomHub()
+	server := httptest.NewServer(handlerWithHub(t.TempDir(), hub))
+	defer server.Close()
+	response, err := http.Post(server.URL+"/api/rooms", "application/json", strings.NewReader(`{"name":"Host"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create status %d", response.StatusCode)
+	}
+	var created lobbyResponse
+	if err = json.NewDecoder(response.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if created.Code == "" || !created.Host || created.PlayerID == "" {
+		t.Fatalf("incomplete create response: %+v", created)
+	}
+	response, err = http.Post(server.URL+"/api/rooms/NOPE/join", "application/json", strings.NewReader(`{"name":"Guest"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing room status %d", response.StatusCode)
+	}
+	response.Body.Close()
+	response, err = http.Post(server.URL+"/api/rooms/"+created.Code+"/join", "application/json", strings.NewReader(`{"name":"Guest"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var joined lobbyResponse
+	if err = json.NewDecoder(response.Body).Decode(&joined); err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusCreated || joined.Host || len(joined.Room.Players) != 2 {
+		t.Fatalf("unexpected join: status=%d body=%+v", response.StatusCode, joined)
 	}
 }
