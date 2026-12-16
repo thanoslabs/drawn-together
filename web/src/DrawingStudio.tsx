@@ -6,9 +6,10 @@ import {serialize,deserialize,allowed} from './drawing-format';
 import type {Modifier} from './drawing-format';
 import type {Point,Operation} from './drawing';
 const palette=['#292c28','#ffffff','#b34d39','#f3c46b','#467b70','#3869b2','#8b55a5'];
-export function DrawingStudio({onOperation,incoming=[],readOnly=false}:{onOperation?:(op:Operation)=>void;incoming?:Operation[];readOnly?:boolean}){
+function savedOperations(key?:string):Operation[]{if(!key)return[];try{const value=localStorage.getItem(key);return value?deserialize(value):[];}catch{return[];}}
+export function DrawingStudio({onOperation,incoming=[],readOnly=false,storageKey}:{onOperation?:(op:Operation)=>void;incoming?:Operation[];readOnly?:boolean;storageKey?:string}){
  const canvas=useRef<HTMLCanvasElement>(null),active=useRef<number|null>(null);
- const [ops,setOps]=useState<Operation[]>([]),[redo,setRedo]=useState<Operation[]>([]);
+ const [ops,setOps]=useState<Operation[]>(()=>savedOperations(storageKey)),[redo,setRedo]=useState<Operation[]>([]);
  const [draft,setDraft]=useState<Extract<Operation,{kind:'stroke'}>|null>(null);
  const [color,setColor]=useState(palette[0]),[width,setWidth]=useState(5),[tool,setTool]=useState<'brush'|'eraser'|'fill'>('brush');
  const [modifier,setModifier]=useState<Modifier>('none'),[json,setJson]=useState(''),[error,setError]=useState(''),[frame,setFrame]=useState<number|null>(null);
@@ -17,6 +18,7 @@ export function DrawingStudio({onOperation,incoming=[],readOnly=false}:{onOperat
  const frameRef=useRef<number|null>(null);
  const renderedRef=useRef<Operation[]>([]);
  const incomingCursor=useRef(0);
+ useEffect(()=>{if(!storageKey)return;try{localStorage.setItem(storageKey,serialize(ops));}catch{/* Local storage may be disabled or full. */}},[ops,storageKey]);
  useEffect(()=>{if(incomingCursor.current<incoming.length){setOps(s=>[...s,...incoming.slice(incomingCursor.current)]);incomingCursor.current=incoming.length;}},[incoming]);
  useEffect(()=>{renderedRef.current=frame!==null?ops.slice(0,frame):draft?[...ops,draft]:ops;const ctx=canvas.current?.getContext('2d',{willReadFrequently:true});if(ctx)render(ctx,renderedRef.current);},[ops,draft,frame]);
  useEffect(()=>{const c=canvas.current;if(!c)return;const resize=()=>{const dpr=Math.max(1,window.devicePixelRatio||1);c.width=Math.round(W*dpr);c.height=Math.round(H*dpr);const ctx=c.getContext('2d',{willReadFrequently:true});if(ctx){ctx.setTransform(dpr,0,0,dpr,0,0);render(ctx,renderedRef.current);}};resize();window.addEventListener('resize',resize);return()=>window.removeEventListener('resize',resize);},[]);
