@@ -1,0 +1,97 @@
+package main
+
+import (
+	"errors"
+	"time"
+)
+
+type modeState struct {
+	Phase    string    `json:"phase"`
+	EndsAt   time.Time `json:"endsAt,omitempty"`
+	ArtistID string    `json:"-"`
+	Prompt   string    `json:"-"`
+	Round    int       `json:"round"`
+}
+
+type gameProjection struct {
+	Mode        string             `json:"mode"`
+	Phase       string             `json:"phase"`
+	EndsAt      time.Time          `json:"endsAt,omitempty"`
+	Round       int                `json:"round"`
+	PlayerCount int                `json:"playerCount"`
+	Drawing     []drawingOperation `json:"drawing,omitempty"`
+	Prompt      string             `json:"prompt,omitempty"`
+	Role        string             `json:"role,omitempty"`
+}
+
+type gameMode interface {
+	ID() string
+	Start(state *modeState, players []string, now time.Time) error
+	Advance(state *modeState, now time.Time) error
+	Tick(state *modeState, now time.Time) bool
+	Project(state modeState, room roomSnapshot, playerID string, spectator bool) gameProjection
+}
+
+type drawGuessMode struct{}
+
+func (drawGuessMode) ID() string { return "draw-guess" }
+
+func (drawGuessMode) Start(state *modeState, players []string, now time.Time) error {
+	if len(players) < 2 {
+		return errors.New("at least two players are required")
+	}
+	state.Round++
+	state.Phase = "draw"
+	state.ArtistID = players[(state.Round-1)%len(players)]
+	state.Prompt = "a paper airplane"
+	state.EndsAt = now.Add(90 * time.Second)
+	return nil
+}
+
+func (drawGuessMode) Advance(state *modeState, now time.Time) error {
+	switch state.Phase {
+	case "lobby":
+		return errors.New("game has not started")
+	case "draw":
+		state.Phase = "guess"
+		state.EndsAt = now.Add(60 * time.Second)
+	case "guess":
+		state.Phase = "reveal"
+		state.EndsAt = now.Add(20 * time.Second)
+	case "reveal":
+		state.Phase = "lobby"
+		state.EndsAt = time.Time{}
+		state.ArtistID = ""
+		state.Prompt = ""
+	default:
+		return errors.New("unknown phase")
+	}
+	return nil
+}
+
+func (m drawGuessMode) Tick(state *modeState, now time.Time) bool {
+	if state.EndsAt.IsZero() || now.Before(state.EndsAt) {
+		return false
+	}
+	return m.Advance(state, now) == nil
+}
+
+func (drawGuessMode) Project(state modeState, room roomSnapshot, playerID string, spectator bool) gameProjection {
+	projection := gameProjection{Mode: "draw-guess", Phase: state.Phase, EndsAt: state.EndsAt, Round: state.Round, PlayerCount: len(room.Players)}
+	if state.Phase == "draw" || state.Phase == "reveal" {
+		projection.Drawing = room.Drawing
+	}
+	if !spectator && playerID == state.ArtistID && state.Phase == "draw" {
+		projection.Prompt = state.Prompt
+		projection.Role = "artist"
+	}
+	if !spectator && state.Phase != "lobby" && playerID != state.ArtistID {
+		projection.Role = "guesser"
+	}
+	if state.Phase == "reveal" {
+		projection.Prompt = state.Prompt
+	}
+	return projection
+}
+
+var modes = map[string]gameMode{"draw-guess": drawGuessMode{}}
