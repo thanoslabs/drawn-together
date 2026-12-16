@@ -294,8 +294,53 @@ func (r *room) disconnect(p *player, conn *websocket.Conn) {
 		p.conn = nil
 		p.lastSeen = time.Now()
 		r.updated = time.Now()
+		if r.hostID == p.id {
+			r.hostID = ""
+			var next *player
+			for _, candidate := range r.players {
+				if candidate.conn != nil && (next == nil || candidate.joinedAt.Before(next.joinedAt)) {
+					next = candidate
+				}
+			}
+			if next != nil {
+				r.hostID = next.id
+			}
+		}
 		snap := r.snapshotLocked()
 		r.broadcastLocked(serverMessage{Type: "player.left", Players: snap.Players, At: time.Now()})
+		r.broadcastLocked(serverMessage{Type: "host.migrated", Players: snap.Players, At: time.Now()})
+	}
+}
+
+func (h *roomHub) cleanup(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for code, r := range h.rooms {
+		r.mu.Lock()
+		for id, p := range r.players {
+			if p.conn == nil && !p.lastSeen.IsZero() && now.Sub(p.lastSeen) > 15*time.Minute {
+				delete(r.players, id)
+				if r.hostID == id {
+					r.hostID = ""
+				}
+			}
+		}
+		if r.hostID == "" {
+			var next *player
+			for _, p := range r.players {
+				if p.conn != nil && (next == nil || p.joinedAt.Before(next.joinedAt)) {
+					next = p
+				}
+			}
+			if next != nil {
+				r.hostID = next.id
+			}
+		}
+		expired := len(r.players) == 0 && now.Sub(r.updated) > 2*time.Hour
+		r.mu.Unlock()
+		if expired {
+			delete(h.rooms, code)
+		}
 	}
 }
 
