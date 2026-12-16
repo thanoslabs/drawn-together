@@ -37,27 +37,35 @@ func TestDrawingOperationValidation(t *testing.T) {
 
 func TestRoomProtocolBroadcastAndHeartbeat(t *testing.T) {
 	hub := newRoomHub()
+	rm, playerID, token, err := hub.create("One")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm.game = modeState{Phase: "draw", ArtistID: playerID, Prompt: "private prompt", EndsAt: time.Now().Add(time.Minute)}
 	server := httptest.NewServer(handlerWithHub(t.TempDir(), hub))
 	defer server.Close()
-	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws?room=ABCD&player=one&name=One"
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws?room=" + rm.code + "&name=One"
 	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	if err := conn.WriteJSON(clientMessage{Type: "auth", PlayerID: playerID, Token: token}); err != nil {
+		t.Fatal(err)
+	}
 	var snapshot serverMessage
 	if err := conn.ReadJSON(&snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Type != "room.state" || snapshot.Room == nil || snapshot.Room.HostID != "one" {
+	if snapshot.Type != "room.state" || snapshot.Room == nil || snapshot.Room.HostID != playerID {
 		t.Fatalf("unexpected initial state: %+v", snapshot)
 	}
 	var game serverMessage
 	if err := conn.ReadJSON(&game); err != nil {
 		t.Fatal(err)
 	}
-	if game.Type != "game.state" || game.Game == nil || game.Game.Prompt != "" {
-		t.Fatalf("unexpected or private initial game state: %+v", game)
+	if game.Type != "game.state" || game.Game == nil || game.Game.Prompt != "private prompt" {
+		t.Fatalf("artist should receive the private prompt: %+v", game)
 	}
 	var joined serverMessage
 	if err := conn.ReadJSON(&joined); err != nil {
@@ -87,15 +95,51 @@ func TestRoomProtocolBroadcastAndHeartbeat(t *testing.T) {
 	if event.Type != "draw" || event.Sequence != 1 {
 		t.Fatalf("unexpected draw event: %+v", event)
 	}
+	_ = conn.Close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		rm.mu.RLock()
+		disconnected := rm.players[playerID].conn == nil
+		rm.mu.RUnlock()
+		if disconnected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	reconnected, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reconnected.Close()
+	if err = reconnected.WriteJSON(clientMessage{Type: "auth", PlayerID: playerID, Token: token}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		var recovered serverMessage
+		if err = reconnected.ReadJSON(&recovered); err != nil {
+			t.Fatal(err)
+		}
+		if recovered.Type == "room.state" {
+			if recovered.Room.Sequence != 1 || len(recovered.Room.Drawing) != 1 {
+				t.Fatalf("room state did not recover: %+v", recovered)
+			}
+			return
+		}
+	}
+	t.Fatal("reconnection did not send the room snapshot")
 }
 
 func TestRoomRejectsFullMembership(t *testing.T) {
-	r := newRoomHub().ensureRoom("FULL")
+	hub := newRoomHub()
+	r, _, _, err := hub.create("Host")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < maxRoomPlayers; i++ {
 		id := string(rune('a' + i))
 		r.players[id] = &player{id: id, name: "player"}
 	}
-	if _, err := r.connect("overflow", "", nil); err == nil {
+	if _, _, _, err := hub.join(r.code, "overflow"); err == nil {
 		t.Fatal("expected room full error")
 	}
 }
@@ -116,7 +160,7 @@ func TestLobbyCreateJoinAndCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	response.Body.Close()
-	if created.Code == "" || !created.Host || created.PlayerID == "" {
+	if created.Code == "" || !created.Host || created.PlayerID == "" || created.Token == "" {
 		t.Fatalf("incomplete create response: %+v", created)
 	}
 	response, err = http.Post(server.URL+"/api/rooms/NOPE/join", "application/json", strings.NewReader(`{"name":"Guest"}`))
@@ -136,7 +180,94 @@ func TestLobbyCreateJoinAndCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	response.Body.Close()
-	if response.StatusCode != http.StatusCreated || joined.Host || len(joined.Room.Players) != 2 {
+	if response.StatusCode != http.StatusCreated || joined.Host || joined.Token == "" || len(joined.Room.Players) != 2 {
 		t.Fatalf("unexpected join: status=%d body=%+v", response.StatusCode, joined)
+	}
+}
+
+func TestSpectatorProjectionDoesNotConsumeSlotOrLeakPrompt(t *testing.T) {
+	hub := newRoomHub()
+	rm, hostID, _, err := hub.create("Host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm.game = modeState{Phase: "draw", ArtistID: hostID, Prompt: "secret clue", EndsAt: time.Now().Add(time.Minute)}
+	before := len(rm.players)
+	server := httptest.NewServer(handlerWithHub(t.TempDir(), hub))
+	defer server.Close()
+	response, err := http.Get(server.URL + "/api/rooms/" + rm.code + "/spectate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var state struct {
+		Room roomSnapshot   `json:"room"`
+		Game gameProjection `json:"game"`
+	}
+	if err = json.NewDecoder(response.Body).Decode(&state); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || state.Game.Prompt != "" {
+		t.Fatalf("spectator projection leaked secret or failed: %+v", state)
+	}
+	if len(rm.players) != before {
+		t.Fatal("spectator consumed a player slot")
+	}
+	if err := rm.mode.Advance(&rm.game, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.mode.Advance(&rm.game, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	response, err = http.Get(server.URL + "/api/rooms/" + rm.code + "/spectate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if err = json.NewDecoder(response.Body).Decode(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Game.Prompt != "secret clue" {
+		t.Fatalf("reveal did not publish clue: %+v", state.Game)
+	}
+}
+
+func TestReconnectTokenAndExpiryCleanup(t *testing.T) {
+	hub := newRoomHub()
+	rm, id, token, err := hub.create("Host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = rm.connect(id, "Host", "wrong-token", nil); err == nil {
+		t.Fatal("expected invalid token")
+	}
+	if !validTokenForPlayer(rm.players[id], token) {
+		t.Fatal("token does not match stored digest")
+	}
+	player := rm.players[id]
+	player.lastSeen = time.Now().Add(-16 * time.Minute)
+	hub.cleanup(time.Now())
+	if _, exists := rm.players[id]; exists {
+		t.Fatal("disconnected player did not expire")
+	}
+	if hub.room(rm.code) == nil {
+		t.Fatal("room expired before its idle retention")
+	}
+	hub.cleanup(time.Now().Add(3 * time.Hour))
+	if hub.room(rm.code) != nil {
+		t.Fatal("empty room did not expire")
+	}
+}
+
+func TestHostMigratesToEarliestConnectedPlayer(t *testing.T) {
+	room := &room{hostID: "host", players: map[string]*player{}, phase: "lobby", mode: drawGuessMode{}, game: modeState{Phase: "lobby"}}
+	hostConn, guestConn := &websocket.Conn{}, &websocket.Conn{}
+	host := &player{id: "host", conn: hostConn, send: make(chan serverMessage, 4), joinedAt: time.Now().Add(-time.Minute)}
+	guest := &player{id: "guest", conn: guestConn, send: make(chan serverMessage, 4), joinedAt: time.Now()}
+	room.players[host.id] = host
+	room.players[guest.id] = guest
+	room.disconnect(host, hostConn)
+	if room.hostID != "guest" {
+		t.Fatalf("host did not migrate: %s", room.hostID)
 	}
 }

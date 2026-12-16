@@ -2,6 +2,8 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,9 +16,11 @@ import (
 )
 
 const (
-	maxMessageBytes = 64 << 10
-	maxPoints       = 2000
-	maxRoomPlayers  = 12
+	maxMessageBytes      = 64 << 10
+	maxPoints            = 2000
+	maxRoomPlayers       = 12
+	maxDrawingOps        = 5000
+	maxMessagesPerSecond = 120
 )
 
 type drawingPoint struct {
@@ -35,6 +39,8 @@ type drawingOperation struct {
 type clientMessage struct {
 	Type      string            `json:"type"`
 	RequestID string            `json:"requestId,omitempty"`
+	PlayerID  string            `json:"playerId,omitempty"`
+	Token     string            `json:"token,omitempty"`
 	Operation *drawingOperation `json:"operation,omitempty"`
 	Name      string            `json:"name,omitempty"`
 }
@@ -47,18 +53,22 @@ type serverMessage struct {
 	Game      *gameProjection   `json:"game,omitempty"`
 	Operation *drawingOperation `json:"operation,omitempty"`
 	Player    *playerSnapshot   `json:"player,omitempty"`
+	PlayerID  string            `json:"playerId,omitempty"`
 	Players   []playerSnapshot  `json:"players,omitempty"`
 	Sequence  uint64            `json:"sequence,omitempty"`
 	At        time.Time         `json:"at,omitempty"`
 }
 
 type player struct {
-	id        string
-	name      string
-	conn      *websocket.Conn
-	send      chan serverMessage
-	lastSeen  time.Time
-	reconnect string
+	id         string
+	name       string
+	conn       *websocket.Conn
+	send       chan serverMessage
+	lastSeen   time.Time
+	joinedAt   time.Time
+	tokenHash  [32]byte
+	rateWindow time.Time
+	rateCount  int
 }
 
 type playerSnapshot struct {
@@ -105,6 +115,7 @@ type joinRoomRequest struct {
 type lobbyResponse struct {
 	Code     string       `json:"code"`
 	PlayerID string       `json:"playerId"`
+	Token    string       `json:"token"`
 	Host     bool         `json:"host"`
 	ShareURL string       `json:"shareUrl"`
 	Room     roomSnapshot `json:"room"`
@@ -120,31 +131,37 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func (h *roomHub) create(name string) (*room, string, error) {
+func (h *roomHub) create(name string) (*room, string, string, error) {
 	if !validPlayerName(name) {
-		return nil, "", errors.New("name must be 1–24 characters")
+		return nil, "", "", errors.New("name must be 1–24 characters")
 	}
 	for attempts := 0; attempts < 5; attempts++ {
 		b, err := randBytes(3)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		code := strings.ToUpper(hex.EncodeToString(b[:2]))
 		id, err := randomHex(16)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
+		}
+		token, err := randomHex(32)
+		if err != nil {
+			return nil, "", "", err
 		}
 		h.mu.Lock()
 		if h.rooms[code] != nil {
 			h.mu.Unlock()
 			continue
 		}
-		r := &room{code: code, hostID: id, players: map[string]*player{id: {id: id, name: name, send: make(chan serverMessage, 64)}}, phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, updated: time.Now()}
+		now := time.Now()
+		hash := sha256.Sum256([]byte(token))
+		r := &room{code: code, hostID: id, players: map[string]*player{id: {id: id, name: name, send: make(chan serverMessage, 64), joinedAt: now, lastSeen: now, tokenHash: hash}}, phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, updated: now}
 		h.rooms[code] = r
 		h.mu.Unlock()
-		return r, id, nil
+		return r, id, token, nil
 	}
-	return nil, "", errors.New("could not allocate a room code")
+	return nil, "", "", errors.New("could not allocate a room code")
 }
 
 func randBytes(n int) ([]byte, error) { b := make([]byte, n); _, err := rand.Read(b); return b, err }
@@ -153,26 +170,35 @@ func validPlayerName(name string) bool {
 	return len(strings.TrimSpace(name)) > 0 && len([]rune(name)) <= 24
 }
 
-func (h *roomHub) join(code, name string) (*room, string, error) {
+func (h *roomHub) join(code, name string) (*room, string, string, error) {
 	if !validPlayerName(name) {
-		return nil, "", errors.New("name must be 1–24 characters")
+		return nil, "", "", errors.New("name must be 1–24 characters")
 	}
 	r := h.room(strings.ToUpper(code))
 	if r == nil {
-		return nil, "", errors.New("room not found")
+		return nil, "", "", errors.New("room not found")
 	}
 	id, err := randomHex(16)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
+	token, err := randomHex(32)
+	if err != nil {
+		return nil, "", "", err
+	}
+	hash := sha256.Sum256([]byte(token))
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.players) >= maxRoomPlayers {
-		return nil, "", errors.New("room is full")
+		return nil, "", "", errors.New("room is full")
 	}
-	r.players[id] = &player{id: id, name: strings.TrimSpace(name), send: make(chan serverMessage, 64)}
-	r.updated = time.Now()
-	return r, id, nil
+	if r.game.Phase != "lobby" {
+		return nil, "", "", errors.New("game is already in progress")
+	}
+	now := time.Now()
+	r.players[id] = &player{id: id, name: strings.TrimSpace(name), send: make(chan serverMessage, 64), joinedAt: now, lastSeen: now, tokenHash: hash}
+	r.updated = now
+	return r, id, token, nil
 }
 
 func (h *roomHub) room(code string) *room {
@@ -225,21 +251,20 @@ func (r *room) broadcastLocked(message serverMessage) {
 	}
 }
 
-func (r *room) connect(id, name string, conn *websocket.Conn) (*player, error) {
+func (r *room) connect(id, name, token string, conn *websocket.Conn) (*player, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.players[id]
-	if p == nil {
-		if len(r.players) >= maxRoomPlayers {
-			return nil, errors.New("room is full")
-		}
-		p = &player{id: id, name: name, send: make(chan serverMessage, 64)}
-		r.players[id] = p
+	if p == nil || token == "" {
+		return nil, errors.New("invalid reconnect credentials")
+	}
+	if !validTokenForPlayer(p, token) {
+		return nil, errors.New("invalid reconnect credentials")
 	}
 	if p.conn != nil {
 		_ = p.conn.Close()
 	}
-	p.conn, p.lastSeen = conn, time.Now()
+	p.conn, p.lastSeen, p.send = conn, time.Now(), make(chan serverMessage, 64)
 	if p.name == "" {
 		p.name = name
 	}
@@ -257,6 +282,11 @@ func (r *room) connect(id, name string, conn *websocket.Conn) (*player, error) {
 	return p, nil
 }
 
+func validTokenForPlayer(p *player, token string) bool {
+	provided := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(provided[:], p.tokenHash[:]) == 1
+}
+
 func (r *room) disconnect(p *player, conn *websocket.Conn) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -264,18 +294,72 @@ func (r *room) disconnect(p *player, conn *websocket.Conn) {
 		p.conn = nil
 		p.lastSeen = time.Now()
 		r.updated = time.Now()
+		if r.hostID == p.id {
+			r.hostID = ""
+			var next *player
+			for _, candidate := range r.players {
+				if candidate.conn != nil && (next == nil || candidate.joinedAt.Before(next.joinedAt)) {
+					next = candidate
+				}
+			}
+			if next != nil {
+				r.hostID = next.id
+			}
+		}
 		snap := r.snapshotLocked()
 		r.broadcastLocked(serverMessage{Type: "player.left", Players: snap.Players, At: time.Now()})
+		r.broadcastLocked(serverMessage{Type: "host.migrated", Players: snap.Players, At: time.Now()})
 	}
 }
 
-func (r *room) handle(p *player, message clientMessage) error {
+func (h *roomHub) cleanup(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for code, r := range h.rooms {
+		r.mu.Lock()
+		for id, p := range r.players {
+			if p.conn == nil && !p.lastSeen.IsZero() && now.Sub(p.lastSeen) > 15*time.Minute {
+				delete(r.players, id)
+				if r.hostID == id {
+					r.hostID = ""
+				}
+			}
+		}
+		if r.hostID == "" {
+			var next *player
+			for _, p := range r.players {
+				if p.conn != nil && (next == nil || p.joinedAt.Before(next.joinedAt)) {
+					next = p
+				}
+			}
+			if next != nil {
+				r.hostID = next.id
+			}
+		}
+		expired := len(r.players) == 0 && now.Sub(r.updated) > 2*time.Hour
+		r.mu.Unlock()
+		if expired {
+			delete(h.rooms, code)
+		}
+	}
+}
+
+func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.players[p.id] != p || p.conn == nil {
+	if r.players[p.id] != p || p.conn != conn {
 		return errors.New("not a room member")
 	}
-	p.lastSeen, r.updated = time.Now(), time.Now()
+	now := time.Now()
+	if now.Sub(p.rateWindow) >= time.Second {
+		p.rateWindow = now
+		p.rateCount = 0
+	}
+	p.rateCount++
+	if p.rateCount > maxMessagesPerSecond {
+		return errors.New("message rate limit exceeded")
+	}
+	p.lastSeen, r.updated = now, now
 	switch message.Type {
 	case "ping":
 		p.send <- serverMessage{Type: "pong", RequestID: message.RequestID, At: time.Now()}
@@ -314,12 +398,32 @@ func (r *room) handle(p *player, message clientMessage) error {
 		r.updated = time.Now()
 		r.broadcastGameLocked()
 	case "draw":
+		if r.game.Phase != "draw" || r.game.ArtistID != p.id {
+			return errors.New("drawing is not allowed in the current phase")
+		}
+		if len(r.drawing) >= maxDrawingOps {
+			return errors.New("drawing operation limit reached")
+		}
 		if message.Operation == nil || !validDrawingOperation(*message.Operation) {
 			return errors.New("invalid drawing operation")
 		}
 		r.drawing = append(r.drawing, *message.Operation)
 		r.sequence++
-		r.broadcastLocked(serverMessage{Type: "draw", Operation: message.Operation, Sequence: r.sequence, At: time.Now()})
+		r.broadcastLocked(serverMessage{Type: "draw", Operation: message.Operation, PlayerID: p.id, Sequence: r.sequence, At: time.Now()})
+	case "host.setMode":
+		if p.id != r.hostID {
+			return errors.New("host permission required")
+		}
+		if r.game.Phase != "lobby" {
+			return errors.New("mode can only change in the lobby")
+		}
+		mode, ok := modes[message.Name]
+		if !ok {
+			return errors.New("unknown game mode")
+		}
+		r.mode = mode
+		r.updated = time.Now()
+		r.broadcastGameLocked()
 	default:
 		return fmt.Errorf("unsupported message type %q", message.Type)
 	}
@@ -376,23 +480,25 @@ func validColor(c string) bool {
 	return true
 }
 
-func (p *player) writePump(done chan struct{}) {
+func writePump(conn *websocket.Conn, send <-chan serverMessage, stop <-chan struct{}, done chan struct{}) {
 	ticker := time.NewTicker(25 * time.Second)
-	defer func() { ticker.Stop(); _ = p.conn.Close(); close(done) }()
+	defer func() { ticker.Stop(); _ = conn.Close(); close(done) }()
 	for {
 		select {
-		case message, ok := <-p.send:
-			_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		case <-stop:
+			return
+		case message, ok := <-send:
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if !ok {
-				_ = p.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				_ = conn.WriteMessage(websocket.CloseMessage, []byte{})
 				return
 			}
-			if err := p.conn.WriteJSON(message); err != nil {
+			if err := conn.WriteJSON(message); err != nil {
 				return
 			}
 		case <-ticker.C:
-			_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := p.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 		}

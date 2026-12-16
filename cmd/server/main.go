@@ -32,12 +32,12 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
-		rm, id, err := hub.create(request.Name)
+		rm, id, token, err := hub.create(request.Name)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Host: true, ShareURL: "/?room=" + rm.code, Room: rm.snapshot()})
+		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Token: token, Host: true, ShareURL: "/?room=" + rm.code, Room: rm.snapshot()})
 	})
 	mux.HandleFunc("POST /api/rooms/{code}/join", func(w http.ResponseWriter, r *http.Request) {
 		var request joinRoomRequest
@@ -45,46 +45,73 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
-		rm, id, err := hub.join(r.PathValue("code"), request.Name)
+		rm, id, token, err := hub.join(r.PathValue("code"), request.Name)
 		if err != nil {
 			status := http.StatusBadRequest
 			if err.Error() == "room not found" {
 				status = http.StatusNotFound
 			}
-			if err.Error() == "room is full" {
+			if err.Error() == "room is full" || err.Error() == "game is already in progress" {
 				status = http.StatusConflict
 			}
 			http.Error(w, err.Error(), status)
 			return
 		}
-		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Room: rm.snapshot()})
+		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Token: token, ShareURL: "/?room=" + rm.code, Room: rm.snapshot()})
+	})
+	mux.HandleFunc("GET /api/rooms/{code}/spectate", func(w http.ResponseWriter, r *http.Request) {
+		rm := hub.room(strings.ToUpper(r.PathValue("code")))
+		if rm == nil {
+			http.Error(w, "room not found", http.StatusNotFound)
+			return
+		}
+		rm.mu.RLock()
+		snapshot := rm.snapshotLocked()
+		projection := rm.mode.Project(rm.game, snapshot, "", true)
+		rm.mu.RUnlock()
+		writeJSON(w, http.StatusOK, struct {
+			Room roomSnapshot   `json:"room"`
+			Game gameProjection `json:"game"`
+		}{Room: snapshot, Game: projection})
 	})
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
-		code, id := r.URL.Query().Get("room"), r.URL.Query().Get("player")
+		code := r.URL.Query().Get("room")
 		name := r.URL.Query().Get("name")
-		if len(code) < 4 || len(code) > 8 || len(id) == 0 || len(id) > 64 || len(name) > 32 {
+		if len(code) < 4 || len(code) > 8 || len(name) > 32 {
 			http.Error(w, "invalid room, player, or name", http.StatusBadRequest)
+			return
+		}
+		rm := hub.room(strings.ToUpper(code))
+		if rm == nil {
+			http.Error(w, "room not found", http.StatusNotFound)
 			return
 		}
 		conn, err := socketUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
-		rm := hub.ensureRoom(code)
-		p, err := rm.connect(id, name, conn)
+		auth, err := readClientMessage(conn)
+		if err == nil && (auth.Type != "auth" || len(auth.PlayerID) == 0 || len(auth.Token) < 32) {
+			err = errors.New("invalid reconnect credentials")
+		}
+		var p *player
+		if err == nil {
+			p, err = rm.connect(auth.PlayerID, name, auth.Token, conn)
+		}
 		if err != nil {
 			_ = conn.WriteJSON(serverMessage{Type: "error", Error: err.Error()})
 			_ = conn.Close()
 			return
 		}
 		done := make(chan struct{})
-		go p.writePump(done)
+		stop := make(chan struct{})
+		go writePump(conn, p.send, stop, done)
 		for {
 			message, err := readClientMessage(conn)
 			if err != nil {
 				break
 			}
-			if err := rm.handle(p, message); err != nil {
+			if err := rm.handle(p, conn, message); err != nil {
 				select {
 				case p.send <- serverMessage{Type: "error", RequestID: message.RequestID, Error: err.Error()}:
 				default:
@@ -92,6 +119,7 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 			}
 		}
 		rm.disconnect(p, conn)
+		close(stop)
 		_ = conn.Close()
 		<-done
 	})
@@ -128,6 +156,14 @@ func main() {
 	if addr == "" {
 		addr = ":8080"
 	}
-	server := &http.Server{Addr: addr, Handler: handler(root), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	hub := newRoomHub()
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			hub.cleanup(now)
+		}
+	}()
+	server := &http.Server{Addr: addr, Handler: handlerWithHub(root, hub), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }
