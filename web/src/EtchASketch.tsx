@@ -21,6 +21,7 @@ export function EtchASketch() {
   const [operations, setOperations] = useState<Operation[]>(loadDrawing);
   const [cursor, setCursor] = useState<Point>(START);
   const cursorRef = useRef(cursor);
+  const heldDirections = useRef(new Set<string>());
 
   useEffect(() => {
     try {
@@ -64,20 +65,18 @@ export function EtchASketch() {
   }, []);
 
   function move(event: KeyboardEvent<HTMLDivElement>) {
-    const vectors: Record<string, Point> = {
-      ArrowLeft: { x: -1, y: 0 },
-      ArrowRight: { x: 1, y: 0 },
-      ArrowUp: { x: 0, y: -1 },
-      ArrowDown: { x: 0, y: 1 },
-    };
-    const direction = vectors[event.key];
-    if (!direction) return;
+    if (!event.key.startsWith('Arrow')) return;
     event.preventDefault();
+    heldDirections.current.add(event.key);
+    const horizontal = Number(heldDirections.current.has('ArrowRight')) - Number(heldDirections.current.has('ArrowLeft'));
+    const vertical = Number(heldDirections.current.has('ArrowDown')) - Number(heldDirections.current.has('ArrowUp'));
+    if (horizontal === 0 && vertical === 0) return;
     const step = event.shiftKey ? 2 : 12;
+    const diagonalScale = horizontal !== 0 && vertical !== 0 ? Math.SQRT1_2 : 1;
     const start = cursorRef.current;
     const end = {
-      x: Math.max(0, Math.min(W, start.x + direction.x * step)),
-      y: Math.max(0, Math.min(H, start.y + direction.y * step)),
+      x: Math.max(0, Math.min(W, start.x + horizontal * step * diagonalScale)),
+      y: Math.max(0, Math.min(H, start.y + vertical * step * diagonalScale)),
     };
     if (start.x === end.x && start.y === end.y) return;
     setOperations(value => [...value, {
@@ -119,8 +118,10 @@ export function EtchASketch() {
       aria-label="Etch-a-Sketch drawing controls"
       onClick={() => drawing.current?.focus()}
       onKeyDown={move}
+      onKeyUp={event => heldDirections.current.delete(event.key)}
+      onBlur={() => heldDirections.current.clear()}
     >
-      <p><strong>Use the arrow keys to draw.</strong> Hold Shift for smaller steps. Click here if the keys stop moving the sketch.</p>
+      <p><strong>Use the arrow keys to draw.</strong> Hold one key from each axis for diagonal lines. Opposing keys cancel each other; hold Shift for finer steps.</p>
       <canvas ref={canvas} width={W} height={H} aria-label="Your Etch-a-Sketch drawing" />
       <div className="etch-status" aria-live="polite">Cursor: {Math.round(cursor.x)}, {Math.round(cursor.y)}</div>
     </div>
