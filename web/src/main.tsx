@@ -27,9 +27,9 @@ function App() {
   const client=useMemo(()=>session?new RoomClient(session.code,session.playerId,session.token,session.name,onEvent,setConnected):null,[session?.code,session?.playerId,session?.token]);
   useEffect(()=>{if(session)localStorage.setItem('drawn-together-session',JSON.stringify(session));},[session]);
   function onEvent(event:RoomEvent){
-    if(event.type==='room.state'&&event.room){setPlayers(event.room.players);if(event.room.drawing.length)setIncoming(event.room.drawing);}
+    if(event.type==='room.state'&&event.room){setPlayers(event.room.players);setIncoming(event.room.drawing??[]);}
     if(event.type==='player.joined'||event.type==='player.left'){if(event.players)setPlayers(event.players);}
-    if(event.type==='game.state'&&event.game){setGame(event.game);if(event.game.drawing)setIncoming(event.game.drawing);}
+    if(event.type==='game.state'&&event.game){setGame(event.game);setIncoming(event.game.drawing??[]);}
     if(event.type==='guess.result')setGuessFeedback(event.correct?'Correct! The prompt is revealed.':'Not quite — try another guess.');
     if(event.type==='draw'&&event.operation&&event.playerId!==session?.playerId)setIncoming(s=>[...s,event.operation!]);
     if(event.type==='error')setError(event.error??'Room connection error');

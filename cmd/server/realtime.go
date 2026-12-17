@@ -493,6 +493,8 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		if guess == "" || len([]rune(guess)) > 64 {
 			return errors.New("guess must be 1–64 characters")
 		}
+		r.lastActivity = now
+		r.dirty = true
 		correct := guess == normalizeGuess(r.game.Prompt)
 		if correct {
 			r.game.WinnerID = p.id
