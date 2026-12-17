@@ -167,7 +167,8 @@ func newRoomHubWithStore(store *sqliteRoomStore) (*roomHub, error) {
 			game.Phase = "lobby"
 		}
 		room := &room{
-			code: saved.Code, hostID: saved.HostID, players: players, drawing: saved.Drawing,
+			// Connections are process-local; the first player to reconnect becomes the resumed host.
+			code: saved.Code, hostID: "", players: players, drawing: saved.Drawing,
 			sequence: saved.Sequence, phase: game.Phase, mode: mode, game: game,
 			createdAt: createdAt, updated: now, lastActivity: lastActivity,
 		}

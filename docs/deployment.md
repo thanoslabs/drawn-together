@@ -16,7 +16,7 @@ The `Publish container` workflow publishes `ghcr.io/thanoslabs/drawn-together` a
 
 SQLite uses write-ahead logging and full synchronous commits. The deployment is limited to one replica and uses a `ReadWriteOnce` claim. Do not mount this database into multiple server processes. To scale horizontally, move room storage to a shared database such as PostgreSQL.
 
-Disconnected players keep a 15-minute reconnect window. Empty rooms expire after 15 minutes without a connected player. A lobby expires after 60 minutes without accepted player activity, even if clients remain connected. Expired room records are removed from SQLite.
+Disconnected players keep a 15-minute reconnect window. After a server restart, the first player to reconnect becomes host. Empty rooms expire after 15 minutes without a connected player. A lobby expires after 60 minutes without accepted player activity, even if clients remain connected. Expired room records are removed from SQLite.
 
 The Kubernetes readiness probe checks `/readyz`, which also checks SQLite. Liveness checks `/healthz`. The starter manifest assumes the cluster's default storage class and reserves a 2 GiB claim; adjust those settings for the target cluster.
 

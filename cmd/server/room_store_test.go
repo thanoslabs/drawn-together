@@ -50,6 +50,9 @@ func TestSQLiteRoomStoreRestoresReconnectAndPrivateGameState(t *testing.T) {
 	}
 	restoredRoom.mu.RLock()
 	defer restoredRoom.mu.RUnlock()
+	if restoredRoom.hostID != "" {
+		t.Fatal("restored room should elect the first player to reconnect as host")
+	}
 	player := restoredRoom.players[playerID]
 	if player == nil || !validTokenForPlayer(player, token) {
 		t.Fatal("reconnect token hash was not restored")
