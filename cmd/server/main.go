@@ -26,6 +26,16 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if hub.store != nil {
+			if err := hub.store.ping(); err != nil {
+				http.Error(w, "room storage is unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+	})
 	mux.HandleFunc("POST /api/rooms", func(w http.ResponseWriter, r *http.Request) {
 		var request createRoomRequest
 		if err := decodeJSON(w, r, &request); err != nil {
@@ -35,6 +45,14 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 		rm, id, token, err := hub.create(request.Name)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := hub.persistRoom(rm); err != nil {
+			if deleteErr := hub.deleteRoom(rm.code); deleteErr != nil {
+				log.Printf("rollback room after SQLite error: %v", deleteErr)
+			}
+			log.Printf("persist new room: %v", err)
+			http.Error(w, errRoomStoreUnavailable.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Token: token, Host: true, ShareURL: "/?room=" + rm.code, Room: rm.snapshot()})
@@ -55,6 +73,12 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 				status = http.StatusConflict
 			}
 			http.Error(w, err.Error(), status)
+			return
+		}
+		if err := hub.persistRoom(rm); err != nil {
+			hub.rollbackJoin(rm, id)
+			log.Printf("persist joined player: %v", err)
+			http.Error(w, errRoomStoreUnavailable.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		writeJSON(w, http.StatusCreated, lobbyResponse{Code: rm.code, PlayerID: id, Token: token, ShareURL: "/?room=" + rm.code, Room: rm.snapshot()})
@@ -103,6 +127,13 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 			_ = conn.Close()
 			return
 		}
+		if err := hub.persistRoom(rm); err != nil {
+			log.Printf("persist room connection: %v", err)
+			_ = conn.WriteJSON(serverMessage{Type: "error", Error: errRoomStoreUnavailable.Error()})
+			rm.disconnect(p, conn)
+			_ = conn.Close()
+			return
+		}
 		done := make(chan struct{})
 		stop := make(chan struct{})
 		go writePump(conn, p.send, stop, done)
@@ -117,8 +148,14 @@ func handlerWithHub(root string, hub *roomHub) http.Handler {
 				default:
 				}
 			}
+			if err := hub.persistRoom(rm); err != nil {
+				log.Printf("persist room update: %v", err)
+			}
 		}
 		rm.disconnect(p, conn)
+		if err := hub.persistRoom(rm); err != nil {
+			log.Printf("persist room disconnect: %v", err)
+		}
 		close(stop)
 		_ = conn.Close()
 		<-done
@@ -156,12 +193,29 @@ func main() {
 	if addr == "" {
 		addr = ":8080"
 	}
-	hub := newRoomHub()
+	dbPath := os.Getenv("DB_PATH")
+	if dbPath == "" {
+		dbPath = "data/drawn-together.sqlite"
+	}
+	store, err := openRoomStore(dbPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer store.close()
+	hub, err := newRoomHubWithStore(store)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, err := range hub.cleanup(time.Now()) {
+		log.Printf("cleanup room state at startup: %v", err)
+	}
 	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for now := range ticker.C {
-			hub.cleanup(now)
+			for _, err := range hub.cleanup(now) {
+				log.Printf("cleanup room state: %v", err)
+			}
 		}
 	}()
 	server := &http.Server{Addr: addr, Handler: handlerWithHub(root, hub), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second}

@@ -16,6 +16,9 @@ FROM alpine:3.22
 WORKDIR /app
 COPY --from=backend /server /app/server
 COPY --from=web /src/web/dist /app/web/dist
+RUN mkdir -p /data && chown 65532:65532 /data
+ENV DB_PATH=/data/drawn-together.sqlite
+VOLUME ["/data"]
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/app/server"]

@@ -21,6 +21,9 @@ const (
 	maxRoomPlayers       = 12
 	maxDrawingOps        = 5000
 	maxMessagesPerSecond = 120
+	reconnectGracePeriod = 15 * time.Minute
+	emptyRoomTTL         = 15 * time.Minute
+	inactiveLobbyTTL     = 60 * time.Minute
 )
 
 type drawingPoint struct {
@@ -89,21 +92,25 @@ type roomSnapshot struct {
 }
 
 type room struct {
-	mu       sync.RWMutex
-	code     string
-	hostID   string
-	players  map[string]*player
-	drawing  []drawingOperation
-	sequence uint64
-	phase    string
-	mode     gameMode
-	game     modeState
-	updated  time.Time
+	mu           sync.RWMutex
+	code         string
+	hostID       string
+	players      map[string]*player
+	drawing      []drawingOperation
+	sequence     uint64
+	phase        string
+	mode         gameMode
+	game         modeState
+	createdAt    time.Time
+	updated      time.Time
+	lastActivity time.Time
+	dirty        bool
 }
 
 type roomHub struct {
 	mu    sync.RWMutex
 	rooms map[string]*room
+	store *sqliteRoomStore
 }
 
 type createRoomRequest struct {
@@ -156,7 +163,7 @@ func (h *roomHub) create(name string) (*room, string, string, error) {
 		}
 		now := time.Now()
 		hash := sha256.Sum256([]byte(token))
-		r := &room{code: code, hostID: id, players: map[string]*player{id: {id: id, name: name, send: make(chan serverMessage, 64), joinedAt: now, lastSeen: now, tokenHash: hash}}, phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, updated: now}
+		r := &room{code: code, hostID: id, players: map[string]*player{id: {id: id, name: name, send: make(chan serverMessage, 64), joinedAt: now, lastSeen: now, tokenHash: hash}}, phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, createdAt: now, updated: now, lastActivity: now, dirty: true}
 		h.rooms[code] = r
 		h.mu.Unlock()
 		return r, id, token, nil
@@ -198,6 +205,8 @@ func (h *roomHub) join(code, name string) (*room, string, string, error) {
 	now := time.Now()
 	r.players[id] = &player{id: id, name: strings.TrimSpace(name), send: make(chan serverMessage, 64), joinedAt: now, lastSeen: now, tokenHash: hash}
 	r.updated = now
+	r.lastActivity = now
+	r.dirty = true
 	return r, id, token, nil
 }
 
@@ -214,7 +223,8 @@ func (h *roomHub) ensureRoom(code string) *room {
 	if r := h.rooms[code]; r != nil {
 		return r
 	}
-	r := &room{code: code, players: make(map[string]*player), phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, updated: time.Now()}
+	now := time.Now()
+	r := &room{code: code, players: make(map[string]*player), phase: "lobby", mode: modes["draw-guess"], game: modeState{Phase: "lobby"}, createdAt: now, updated: now, lastActivity: now, dirty: true}
 	h.rooms[code] = r
 	return r
 }
@@ -264,14 +274,17 @@ func (r *room) connect(id, name, token string, conn *websocket.Conn) (*player, e
 	if p.conn != nil {
 		_ = p.conn.Close()
 	}
-	p.conn, p.lastSeen, p.send = conn, time.Now(), make(chan serverMessage, 64)
+	now := time.Now()
+	p.conn, p.lastSeen, p.send = conn, now, make(chan serverMessage, 64)
 	if p.name == "" {
 		p.name = name
 	}
 	if r.hostID == "" {
 		r.hostID = id
 	}
-	r.updated = time.Now()
+	r.updated = now
+	r.lastActivity = now
+	r.dirty = true
 	snap := r.snapshotLocked()
 	p.send <- serverMessage{Type: "room.state", Room: &snap, At: time.Now()}
 	if r.mode != nil {
@@ -294,6 +307,8 @@ func (r *room) disconnect(p *player, conn *websocket.Conn) {
 		p.conn = nil
 		p.lastSeen = time.Now()
 		r.updated = time.Now()
+		r.lastActivity = r.updated
+		r.dirty = true
 		if r.hostID == p.id {
 			r.hostID = ""
 			var next *player
@@ -312,17 +327,20 @@ func (r *room) disconnect(p *player, conn *websocket.Conn) {
 	}
 }
 
-func (h *roomHub) cleanup(now time.Time) {
+func (h *roomHub) cleanup(now time.Time) []error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	changed := make([]*room, 0)
+	expired := make([]string, 0)
 	for code, r := range h.rooms {
 		r.mu.Lock()
+		roomChanged := false
 		for id, p := range r.players {
-			if p.conn == nil && !p.lastSeen.IsZero() && now.Sub(p.lastSeen) > 15*time.Minute {
+			if p.conn == nil && !p.lastSeen.IsZero() && now.Sub(p.lastSeen) > reconnectGracePeriod {
 				delete(r.players, id)
 				if r.hostID == id {
 					r.hostID = ""
 				}
+				roomChanged = true
 			}
 		}
 		if r.hostID == "" {
@@ -334,14 +352,51 @@ func (h *roomHub) cleanup(now time.Time) {
 			}
 			if next != nil {
 				r.hostID = next.id
+				roomChanged = true
 			}
 		}
-		expired := len(r.players) == 0 && now.Sub(r.updated) > 2*time.Hour
-		r.mu.Unlock()
-		if expired {
+		connected := 0
+		for _, p := range r.players {
+			if p.conn != nil {
+				connected++
+			}
+		}
+		inactiveLobby := r.game.Phase == "lobby" && !r.lastActivity.IsZero() && now.Sub(r.lastActivity) >= inactiveLobbyTTL
+		emptyRoom := connected == 0 && !r.updated.IsZero() && now.Sub(r.updated) >= emptyRoomTTL
+		if inactiveLobby || emptyRoom {
+			for _, p := range r.players {
+				if p.conn != nil {
+					_ = p.conn.Close()
+					p.conn = nil
+				}
+			}
 			delete(h.rooms, code)
+			r.mu.Unlock()
+			expired = append(expired, code)
+			continue
+		}
+		if roomChanged {
+			r.dirty = true
+			changed = append(changed, r)
+		}
+		r.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	var failures []error
+	for _, r := range changed {
+		if err := h.persistRoom(r); err != nil {
+			failures = append(failures, err)
 		}
 	}
+	if h.store != nil {
+		for _, code := range expired {
+			if err := h.store.deleteRoom(code); err != nil {
+				failures = append(failures, fmt.Errorf("delete expired room %s: %w", code, err))
+			}
+		}
+	}
+	return failures
 }
 
 func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) error {
@@ -365,6 +420,8 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		p.send <- serverMessage{Type: "pong", RequestID: message.RequestID, At: time.Now()}
 		if r.mode != nil && r.mode.Tick(&r.game, time.Now()) {
 			r.phase = r.game.Phase
+			r.lastActivity = now
+			r.dirty = true
 			r.broadcastGameLocked()
 		}
 	case "host.start":
@@ -383,6 +440,8 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		}
 		r.phase = r.game.Phase
 		r.updated = time.Now()
+		r.lastActivity = now
+		r.dirty = true
 		r.broadcastGameLocked()
 	case "host.advance":
 		if p.id != r.hostID {
@@ -396,6 +455,8 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		}
 		r.phase = r.game.Phase
 		r.updated = time.Now()
+		r.lastActivity = now
+		r.dirty = true
 		r.broadcastGameLocked()
 	case "draw":
 		if r.game.Phase != "draw" || r.game.ArtistID != p.id {
@@ -409,6 +470,8 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		}
 		r.drawing = append(r.drawing, *message.Operation)
 		r.sequence++
+		r.lastActivity = now
+		r.dirty = true
 		r.broadcastLocked(serverMessage{Type: "draw", Operation: message.Operation, PlayerID: p.id, Sequence: r.sequence, At: time.Now()})
 	case "host.setMode":
 		if p.id != r.hostID {
@@ -423,6 +486,8 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		}
 		r.mode = mode
 		r.updated = time.Now()
+		r.lastActivity = now
+		r.dirty = true
 		r.broadcastGameLocked()
 	default:
 		return fmt.Errorf("unsupported message type %q", message.Type)
