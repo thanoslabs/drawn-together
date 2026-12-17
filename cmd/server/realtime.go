@@ -46,6 +46,7 @@ type clientMessage struct {
 	Token     string            `json:"token,omitempty"`
 	Operation *drawingOperation `json:"operation,omitempty"`
 	Name      string            `json:"name,omitempty"`
+	Guess     string            `json:"guess,omitempty"`
 }
 
 type serverMessage struct {
@@ -60,6 +61,7 @@ type serverMessage struct {
 	Players   []playerSnapshot  `json:"players,omitempty"`
 	Sequence  uint64            `json:"sequence,omitempty"`
 	At        time.Time         `json:"at,omitempty"`
+	Correct   *bool             `json:"correct,omitempty"`
 }
 
 type player struct {
@@ -473,6 +475,29 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		r.lastActivity = now
 		r.dirty = true
 		r.broadcastLocked(serverMessage{Type: "draw", Operation: message.Operation, PlayerID: p.id, Sequence: r.sequence, At: time.Now()})
+	case "guess":
+		if r.game.Phase != "guess" {
+			return errors.New("guesses are not allowed in the current phase")
+		}
+		if p.id == r.game.ArtistID {
+			return errors.New("the artist cannot guess")
+		}
+		guess := normalizeGuess(message.Guess)
+		if guess == "" || len([]rune(guess)) > 64 {
+			return errors.New("guess must be 1–64 characters")
+		}
+		correct := guess == normalizeGuess(r.game.Prompt)
+		if correct {
+			r.game.WinnerID = p.id
+			r.game.Phase = "reveal"
+			r.game.EndsAt = now.Add(20 * time.Second)
+			r.phase = "reveal"
+			r.dirty = true
+		}
+		p.send <- serverMessage{Type: "guess.result", RequestID: message.RequestID, Correct: &correct, At: now}
+		if correct {
+			r.broadcastGameLocked()
+		}
 	case "host.setMode":
 		if p.id != r.hostID {
 			return errors.New("host permission required")
@@ -493,6 +518,10 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		return fmt.Errorf("unsupported message type %q", message.Type)
 	}
 	return nil
+}
+
+func normalizeGuess(value string) string {
+	return strings.ToLower(strings.Join(strings.Fields(value), " "))
 }
 
 func (r *room) broadcastGameLocked() {

@@ -6,11 +6,12 @@ import (
 )
 
 type modeState struct {
-	Phase    string    `json:"phase"`
-	EndsAt   time.Time `json:"endsAt,omitempty"`
-	ArtistID string    `json:"artistId,omitempty"`
-	Prompt   string    `json:"prompt,omitempty"`
-	Round    int       `json:"round"`
+	Phase    string         `json:"phase"`
+	EndsAt   time.Time      `json:"endsAt,omitempty"`
+	ArtistID string         `json:"artistId,omitempty"`
+	Prompt   string         `json:"prompt,omitempty"`
+	Round    int            `json:"round"`
+	WinnerID string         `json:"winnerId,omitempty"`
 }
 
 type gameProjection struct {
@@ -22,7 +23,9 @@ type gameProjection struct {
 	Drawing     []drawingOperation `json:"drawing,omitempty"`
 	Prompt      string             `json:"prompt,omitempty"`
 	Role        string             `json:"role,omitempty"`
+	WinnerID    string             `json:"winnerId,omitempty"`
 }
+
 
 type gameMode interface {
 	ID() string
@@ -44,6 +47,7 @@ func (drawGuessMode) Start(state *modeState, players []string, now time.Time) er
 	state.Phase = "draw"
 	state.ArtistID = players[(state.Round-1)%len(players)]
 	state.Prompt = "a paper airplane"
+	state.WinnerID = ""
 	state.EndsAt = now.Add(90 * time.Second)
 	return nil
 }
@@ -78,9 +82,10 @@ func (m drawGuessMode) Tick(state *modeState, now time.Time) bool {
 
 func (drawGuessMode) Project(state modeState, room roomSnapshot, playerID string, spectator bool) gameProjection {
 	projection := gameProjection{Mode: "draw-guess", Phase: state.Phase, EndsAt: state.EndsAt, Round: state.Round, PlayerCount: len(room.Players)}
-	if state.Phase == "draw" || state.Phase == "reveal" {
+	if state.Phase == "draw" || state.Phase == "guess" || state.Phase == "reveal" {
 		projection.Drawing = room.Drawing
 	}
+	projection.WinnerID = state.WinnerID
 	if !spectator && playerID == state.ArtistID && state.Phase == "draw" {
 		projection.Prompt = state.Prompt
 		projection.Role = "artist"

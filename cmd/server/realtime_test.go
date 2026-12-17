@@ -35,6 +35,44 @@ func TestDrawingOperationValidation(t *testing.T) {
 	}
 }
 
+func TestGuessFeedbackIsPrivateAndCorrectGuessReveals(t *testing.T) {
+	artistConn, guesserConn := &websocket.Conn{}, &websocket.Conn{}
+	artist := &player{id: "artist", conn: artistConn, send: make(chan serverMessage, 8)}
+	guesser := &player{id: "guesser", conn: guesserConn, send: make(chan serverMessage, 8)}
+	room := &room{
+		code: "ABCD", hostID: "artist", players: map[string]*player{"artist": artist, "guesser": guesser},
+		mode: drawGuessMode{}, game: modeState{Phase: "guess", ArtistID: artist.id, Prompt: "a paper airplane", EndsAt: time.Now().Add(time.Minute)},
+	}
+	if err := room.handle(guesser, guesserConn, clientMessage{Type: "guess", Guess: "not it"}); err != nil {
+		t.Fatal(err)
+	}
+	feedback := <-guesser.send
+	if feedback.Type != "guess.result" || feedback.Correct == nil || *feedback.Correct {
+		t.Fatalf("expected private incorrect result: %+v", feedback)
+	}
+	select {
+	case message := <-artist.send:
+		t.Fatalf("incorrect guess leaked to artist: %+v", message)
+	default:
+	}
+	if err := room.handle(artist, artistConn, clientMessage{Type: "guess", Guess: "a paper airplane"}); err == nil {
+		t.Fatal("artist should not be allowed to guess")
+	}
+	if err := room.handle(guesser, guesserConn, clientMessage{Type: "guess", Guess: " A   PAPER airplane "}); err != nil {
+		t.Fatal(err)
+	}
+	feedback = <-guesser.send
+	if feedback.Type != "guess.result" || feedback.Correct == nil || !*feedback.Correct {
+		t.Fatalf("expected correct private result: %+v", feedback)
+	}
+	if room.game.Phase != "reveal" || room.game.WinnerID != guesser.id {
+		t.Fatalf("correct guess did not reveal the answer: %+v", room.game)
+	}
+	if message := <-artist.send; message.Type != "game.state" || message.Game.Prompt != "a paper airplane" {
+		t.Fatalf("artist did not receive reveal state: %+v", message)
+	}
+}
+
 func TestRoomProtocolBroadcastAndHeartbeat(t *testing.T) {
 	hub := newRoomHub()
 	rm, playerID, token, err := hub.create("One")
