@@ -2,7 +2,7 @@ import type { Operation } from './drawing';
 
 export type PlayerView = { id:string; name:string; connected:boolean; host:boolean };
 export type RoomView = { code:string; players:PlayerView[]; drawing:Operation[]; sequence:number; phase:string; hostId:string; modeId?:string };
-export type GameView = { mode:string; phase:string; endsAt?:string; round:number; playerCount:number; drawing?:Operation[]; prompt?:string; role?:string; winnerId?:string };
+export type GameView = { mode:string; phase:string; endsAt?:string; round:number; playerCount:number; drawing?:Operation[]; prompt?:string; role?:string; winnerId?:string; scores?:{playerId:string;name:string;score:number}[] };
 export type RoomEvent = { type:string; room?:RoomView; game?:GameView; players?:PlayerView[]; operation?:Operation; playerId?:string; error?:string; requestId?:string; sequence?:number; correct?:boolean };
 
 export class RoomClient {
