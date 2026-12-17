@@ -8,8 +8,8 @@ import (
 type modeState struct {
 	Phase    string    `json:"phase"`
 	EndsAt   time.Time `json:"endsAt,omitempty"`
-	ArtistID string    `json:"-"`
-	Prompt   string    `json:"-"`
+	ArtistID string    `json:"artistId,omitempty"`
+	Prompt   string    `json:"prompt,omitempty"`
 	Round    int       `json:"round"`
 }
 

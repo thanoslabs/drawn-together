@@ -13,6 +13,7 @@ on:
 # Needed to push the release tag and create the GitHub release.
 permissions:
   contents: write
+  packages: write
 
 # Serialize releases so back-to-back merges to main don't race on tag creation.
 concurrency:
@@ -77,6 +78,25 @@ jobs:
           echo "base=${BASE} labels=[${LABELS:-none}] bump=${LEVEL} version=${VERSION}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish versioned container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Tag release
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -87,11 +107,8 @@ jobs:
           git tag -a "${VERSION}" -m "Release ${VERSION}"
           git push origin "refs/tags/${VERSION}"
 
-      # TODO(project): build and publish release artifacts for this version, e.g.:
-      #   - docker build -t <registry>/<image>:${VERSION} . && docker push <registry>/<image>:${VERSION}
-      #   - go build / goreleaser release
-      #   - npm publish / cargo publish
-      # Then attach files to the release with: gh release upload "${VERSION}" <files...>
+      # TODO(project): build and attach other release artifacts such as a
+      # standalone binary. The versioned container image is published above.
       #
       # NOTE: pushes/creations made with the default GITHUB_TOKEN do NOT trigger
       # other workflows (e.g. on: push of tags, on: release). If release events

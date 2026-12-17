@@ -25,7 +25,7 @@ Future candidates include Telephone, Forgery, Mashup and Party Mix. These are no
 
 ## Architecture
 
-Proposed stack: Go HTTP/WebSocket server, React/TypeScript/Vite frontend, Canvas API and Pointer Events. Initially server-authoritative in-memory sessions; PostgreSQL only when persistence is required. Serve compiled frontend from Go in one container. GHCR, Flux-managed Kubernetes and Cloudflare Tunnel for deployment. Preserve existing template conventions, pin tools in .tool-versions, use nebula-md for documentation.
+Proposed stack: Go HTTP/WebSocket server, React/TypeScript/Vite frontend, Canvas API and Pointer Events. Serve the compiled frontend from Go in one container. The initial deployment uses SQLite on a persistent volume, with one server replica; move to PostgreSQL before horizontal scaling. GHCR, Flux-managed Kubernetes and Cloudflare Tunnel for deployment. Preserve existing template conventions, pin tools in .tool-versions, use nebula-md for documentation.
 
 Separate shared drawing engine, lobby/session transport, game runtime and mode implementations. Each mode declares configuration, phases, permitted actions, role-specific state projections, scoring, victory conditions and spectator presentation. Do not transmit secrets to unauthorized clients, including hosts. Validate actions and bound message sizes, rates and drawing payloads server-side. Reconnection restores only authorized state. No dynamic plugin loading initially.
 
@@ -49,7 +49,7 @@ All milestones below are planned, not completed.
 | M9 | Reconnection and session recovery |
 | M10 | Draw & Guess playable end-to-end |
 | M11 | Scoring, leaderboards and round transitions |
-| M12 | Initial deployment and multiplayer playtesting |
+| M12 | Single-replica SQLite deployment, GHCR image publishing and multiplayer playtesting |
 | M13 | Paired prompt library and private role assignment |
 | M14 | Simultaneous drawing and gallery presentation |
 | M15 | Impostor Classic |
