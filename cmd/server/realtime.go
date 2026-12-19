@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,7 @@ type clientMessage struct {
 	Token     string            `json:"token,omitempty"`
 	Operation *drawingOperation `json:"operation,omitempty"`
 	Name      string            `json:"name,omitempty"`
+	Guess     string            `json:"guess,omitempty"`
 }
 
 type serverMessage struct {
@@ -60,6 +62,7 @@ type serverMessage struct {
 	Players   []playerSnapshot  `json:"players,omitempty"`
 	Sequence  uint64            `json:"sequence,omitempty"`
 	At        time.Time         `json:"at,omitempty"`
+	Correct   *bool             `json:"correct,omitempty"`
 }
 
 type player struct {
@@ -418,7 +421,7 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 	switch message.Type {
 	case "ping":
 		p.send <- serverMessage{Type: "pong", RequestID: message.RequestID, At: time.Now()}
-		if r.mode != nil && r.mode.Tick(&r.game, time.Now()) {
+		if r.tickGameLocked(time.Now()) {
 			r.phase = r.game.Phase
 			r.lastActivity = now
 			r.dirty = true
@@ -431,13 +434,11 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		if r.mode == nil {
 			return errors.New("game mode unavailable")
 		}
-		ids := make([]string, 0, len(r.players))
-		for id := range r.players {
-			ids = append(ids, id)
-		}
-		if err := r.mode.Start(&r.game, ids, time.Now()); err != nil {
+		if err := r.mode.Start(&r.game, r.orderedPlayerIDsLocked(), time.Now()); err != nil {
 			return err
 		}
+		r.drawing = nil
+		r.sequence = 0
 		r.phase = r.game.Phase
 		r.updated = time.Now()
 		r.lastActivity = now
@@ -450,8 +451,16 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		if r.mode == nil {
 			return errors.New("game mode unavailable")
 		}
+		previousPhase := r.game.Phase
 		if err := r.mode.Advance(&r.game, time.Now()); err != nil {
 			return err
+		}
+		if previousPhase == "reveal" {
+			if err := r.mode.Start(&r.game, r.orderedPlayerIDsLocked(), time.Now()); err != nil {
+				return err
+			}
+			r.drawing = nil
+			r.sequence = 0
 		}
 		r.phase = r.game.Phase
 		r.updated = time.Now()
@@ -473,6 +482,36 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		r.lastActivity = now
 		r.dirty = true
 		r.broadcastLocked(serverMessage{Type: "draw", Operation: message.Operation, PlayerID: p.id, Sequence: r.sequence, At: time.Now()})
+	case "guess":
+		if r.game.Phase != "guess" {
+			return errors.New("guesses are not allowed in the current phase")
+		}
+		if p.id == r.game.ArtistID {
+			return errors.New("the artist cannot guess")
+		}
+		guess := normalizeGuess(message.Guess)
+		if guess == "" || len([]rune(guess)) > 64 {
+			return errors.New("guess must be 1–64 characters")
+		}
+		r.lastActivity = now
+		r.dirty = true
+		correct := guess == normalizeGuess(r.game.Prompt)
+		if correct {
+			r.game.WinnerID = p.id
+			if r.game.Scores == nil {
+				r.game.Scores = make(map[string]int, len(r.players))
+			}
+			r.game.Scores[p.id] += 2
+			r.game.Scores[r.game.ArtistID]++
+			r.game.Phase = "reveal"
+			r.game.EndsAt = now.Add(20 * time.Second)
+			r.phase = "reveal"
+			r.dirty = true
+		}
+		p.send <- serverMessage{Type: "guess.result", RequestID: message.RequestID, Correct: &correct, At: now}
+		if correct {
+			r.broadcastGameLocked()
+		}
 	case "host.setMode":
 		if p.id != r.hostID {
 			return errors.New("host permission required")
@@ -493,6 +532,48 @@ func (r *room) handle(p *player, conn *websocket.Conn, message clientMessage) er
 		return fmt.Errorf("unsupported message type %q", message.Type)
 	}
 	return nil
+}
+
+func (r *room) orderedPlayerIDsLocked() []string {
+	players := make([]*player, 0, len(r.players))
+	for _, p := range r.players {
+		players = append(players, p)
+	}
+	sort.Slice(players, func(i, j int) bool {
+		if players[i].joinedAt.Equal(players[j].joinedAt) {
+			return players[i].id < players[j].id
+		}
+		return players[i].joinedAt.Before(players[j].joinedAt)
+	})
+	ids := make([]string, 0, len(players))
+	for _, p := range players {
+		ids = append(ids, p.id)
+	}
+	return ids
+}
+
+func (r *room) tickGameLocked(now time.Time) bool {
+	if r.mode == nil {
+		return false
+	}
+	previousPhase := r.game.Phase
+	if !r.mode.Tick(&r.game, now) {
+		return false
+	}
+	if previousPhase == "reveal" && r.game.Phase == "lobby" {
+		if err := r.mode.Start(&r.game, r.orderedPlayerIDsLocked(), now); err != nil {
+			r.game.Phase = "lobby"
+			r.phase = "lobby"
+			return true
+		}
+		r.drawing = nil
+		r.sequence = 0
+	}
+	return true
+}
+
+func normalizeGuess(value string) string {
+	return strings.ToLower(strings.Join(strings.Fields(value), " "))
 }
 
 func (r *room) broadcastGameLocked() {

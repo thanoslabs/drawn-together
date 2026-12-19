@@ -2,15 +2,19 @@ package main
 
 import (
 	"errors"
+	"sort"
+	"strings"
 	"time"
 )
 
 type modeState struct {
-	Phase    string    `json:"phase"`
-	EndsAt   time.Time `json:"endsAt,omitempty"`
-	ArtistID string    `json:"artistId,omitempty"`
-	Prompt   string    `json:"prompt,omitempty"`
-	Round    int       `json:"round"`
+	Phase    string         `json:"phase"`
+	EndsAt   time.Time      `json:"endsAt,omitempty"`
+	ArtistID string         `json:"artistId,omitempty"`
+	Prompt   string         `json:"prompt,omitempty"`
+	Round    int            `json:"round"`
+	WinnerID string         `json:"winnerId,omitempty"`
+	Scores   map[string]int `json:"scores,omitempty"`
 }
 
 type gameProjection struct {
@@ -22,6 +26,14 @@ type gameProjection struct {
 	Drawing     []drawingOperation `json:"drawing,omitempty"`
 	Prompt      string             `json:"prompt,omitempty"`
 	Role        string             `json:"role,omitempty"`
+	WinnerID    string             `json:"winnerId,omitempty"`
+	Scores      []playerScore      `json:"scores,omitempty"`
+}
+
+type playerScore struct {
+	PlayerID string `json:"playerId"`
+	Name     string `json:"name"`
+	Score    int    `json:"score"`
 }
 
 type gameMode interface {
@@ -41,9 +53,13 @@ func (drawGuessMode) Start(state *modeState, players []string, now time.Time) er
 		return errors.New("at least two players are required")
 	}
 	state.Round++
+	if state.Scores == nil {
+		state.Scores = make(map[string]int, len(players))
+	}
 	state.Phase = "draw"
 	state.ArtistID = players[(state.Round-1)%len(players)]
 	state.Prompt = "a paper airplane"
+	state.WinnerID = ""
 	state.EndsAt = now.Add(90 * time.Second)
 	return nil
 }
@@ -78,9 +94,22 @@ func (m drawGuessMode) Tick(state *modeState, now time.Time) bool {
 
 func (drawGuessMode) Project(state modeState, room roomSnapshot, playerID string, spectator bool) gameProjection {
 	projection := gameProjection{Mode: "draw-guess", Phase: state.Phase, EndsAt: state.EndsAt, Round: state.Round, PlayerCount: len(room.Players)}
-	if state.Phase == "draw" || state.Phase == "reveal" {
+	if state.Phase == "draw" || state.Phase == "guess" || state.Phase == "reveal" {
 		projection.Drawing = room.Drawing
 	}
+	projection.WinnerID = state.WinnerID
+	for _, player := range room.Players {
+		projection.Scores = append(projection.Scores, playerScore{PlayerID: player.ID, Name: player.Name, Score: state.Scores[player.ID]})
+	}
+	sort.Slice(projection.Scores, func(i, j int) bool {
+		if projection.Scores[i].Score != projection.Scores[j].Score {
+			return projection.Scores[i].Score > projection.Scores[j].Score
+		}
+		if projection.Scores[i].Name != projection.Scores[j].Name {
+			return strings.ToLower(projection.Scores[i].Name) < strings.ToLower(projection.Scores[j].Name)
+		}
+		return projection.Scores[i].PlayerID < projection.Scores[j].PlayerID
+	})
 	if !spectator && playerID == state.ArtistID && state.Phase == "draw" {
 		projection.Prompt = state.Prompt
 		projection.Role = "artist"
