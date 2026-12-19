@@ -73,6 +73,45 @@ func TestGuessFeedbackIsPrivateAndCorrectGuessReveals(t *testing.T) {
 	}
 }
 
+func TestCorrectGuessAwardsPointsAndProjectsLeaderboard(t *testing.T) {
+	artistConn, guesserConn := &websocket.Conn{}, &websocket.Conn{}
+	artist := &player{id: "artist", name: "Artist", conn: artistConn, joinedAt: time.Now(), send: make(chan serverMessage, 8)}
+	guesser := &player{id: "guesser", name: "Guesser", conn: guesserConn, joinedAt: time.Now().Add(time.Second), send: make(chan serverMessage, 8)}
+	room := &room{
+		code: "ABCD", hostID: artist.id, players: map[string]*player{"artist": artist, "guesser": guesser},
+		mode: drawGuessMode{}, game: modeState{Phase: "guess", ArtistID: artist.id, Prompt: "a paper airplane", Round: 1},
+	}
+	if err := room.handle(guesser, guesserConn, clientMessage{Type: "guess", Guess: "a paper airplane"}); err != nil {
+		t.Fatal(err)
+	}
+	if room.game.Scores[guesser.id] != 2 || room.game.Scores[artist.id] != 1 {
+		t.Fatalf("unexpected round scores: %+v", room.game.Scores)
+	}
+	projection := room.mode.Project(room.game, room.snapshotLocked(), "spectator", true)
+	if len(projection.Scores) != 2 || projection.Scores[0].PlayerID != guesser.id || projection.Scores[1].PlayerID != artist.id {
+		t.Fatalf("leaderboard is not sorted by score: %+v", projection.Scores)
+	}
+}
+
+func TestRevealAdvanceStartsNextRoundAndClearsDrawing(t *testing.T) {
+	first := &player{id: "first", name: "First", joinedAt: time.Now(), send: make(chan serverMessage, 4)}
+	second := &player{id: "second", name: "Second", joinedAt: time.Now().Add(time.Second), send: make(chan serverMessage, 4)}
+	room := &room{
+		code: "ABCD", hostID: first.id, players: map[string]*player{"second": second, "first": first},
+		mode: drawGuessMode{}, game: modeState{Phase: "reveal", Round: 1, ArtistID: first.id, Prompt: "a paper airplane", Scores: map[string]int{first.id: 1}},
+		drawing: []drawingOperation{{Kind: "clear"}}, sequence: 7,
+	}
+	if err := room.handle(first, nil, clientMessage{Type: "host.advance"}); err != nil {
+		t.Fatal(err)
+	}
+	if room.game.Phase != "draw" || room.game.Round != 2 || room.game.ArtistID != second.id {
+		t.Fatalf("next round did not rotate artist: %+v", room.game)
+	}
+	if room.sequence != 0 || len(room.drawing) != 0 || room.game.Scores[first.id] != 1 {
+		t.Fatalf("next round did not reset only the round drawing: room=%+v game=%+v", room, room.game)
+	}
+}
+
 func TestRoomProtocolBroadcastAndHeartbeat(t *testing.T) {
 	hub := newRoomHub()
 	rm, playerID, token, err := hub.create("One")
